@@ -51,7 +51,7 @@ export const notify = createNotifyClient({
 })
 ```
 
-用户点击「开启提醒」后调用一次订阅。发送即时纯文本时只需提供 `content`，平台在响应的 `id` 字段返回提醒 ID。
+用户点击「开启提醒」后调用一次订阅。使用 SDK 发送即时纯文本时只需传入 `content`。SDK 自动填写 HTTP 请求必需的 `requestId`，平台在响应的 `id` 字段返回提醒 ID。
 
 ```js
 await notify.subscribe()
@@ -96,14 +96,14 @@ const reminder = await notify.remind({
 | 路径 | 请求体 | 鉴权和结果 |
 | --- | --- | --- |
 | `/subscriptions` | `{accountId, code, consent: true}` | 校验 Rokid 一次性账号码，成功返回 `{subscriptionToken}` |
-| `/reminders` | `{content, sendAt?, route?, parameters?, requestId?}` | Bearer。新建返回 201 和 `{id,status,sendAt}`。同一订阅用相同 `requestId` 重试原请求时返回 200 和原记录，变更文案、页面、参数或时间则返回 409 |
+| `/reminders` | `{requestId, content, sendAt?, route?, parameters?}` | Bearer。缺少 `requestId` 返回 400。新建返回 201 和 `{id,status,sendAt}`。同一订阅用相同 `requestId` 重试原请求时返回 200 和原记录，变更文案、页面、参数或时间则返回 409 |
 | `/reminders/{id}/cancel` | `{}` | Bearer。取消排队中的提醒 |
 | `/reminders/{id}/opened` | `{openCode}` | Bearer 和随通知传入页面的点击凭据。仅带页面的提醒支持打开回执 |
 | `/unsubscribe` | `{}` | Bearer。撤销令牌、取消待发送提醒并停止后续重试。已经发往云端的请求可能完成 |
 
 `content` 为必填非空文本，最多 256 个 Unicode 码点。`sendAt` 采用含时区的 ISO 8601 时间，省略时即时入队。`parameters` 是 JSON 对象，序列化后的 UTF-8 数据最多 2 KiB。传入非空参数时必须同时提供 `route`。平台会补充 `reminderId` 和 `openCode`，请为业务字段使用其他名称。
 
-直接调用 HTTP 时可省略 `requestId`。服务端将每个无键 POST 作为独立的创建请求，即使文案相同，每次创建成功也会返回新的提醒 `id`。自行实现重试的客户端可以在首次 POST 前生成并保存去重键，重发时提交相同的键和内容。
+直接调用 HTTP 时，客户端须在第一次 POST 前为该次业务动作生成并保存 `requestId`。同一动作的所有重试沿用原键和原始内容；另一次独立发送使用新键。缺少键的请求返回 HTTP 400，不创建或计量提醒。
 
 直接使用 HTTP 联调时，从已获用户同意的设备读取当前 `accountId` 和新生成的 `code`，分别放入环境变量 `ROKID_ACCOUNT_ID`、`ROKID_ACCOUNT_CODE`。下面用 `jq` 构造订阅请求，并将返回的令牌留在本次 shell 会话中。`NOTIFY_ORIGIN` 是平台服务地址，`APP_ID` 是平台分配的 App ID。
 
@@ -116,13 +116,13 @@ SUBSCRIPTION_TOKEN=$(
 )
 ```
 
-第一条请求仅传文案。第二条发送带课程参数的页面通知，使用可重试的业务键。
+第一条请求发送纯文本，第二条发送带课程参数的页面通知。两条请求各有独立的业务键，可以安全地原样重试。
 
 ```sh
 curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
   -H "Authorization: Bearer $SUBSCRIPTION_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"content":"这一轮专注结束了，休息一下。"}'
+  -d '{"requestId":"focus-session-42-end","content":"这一轮专注结束了，休息一下。"}'
 
 curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
   -H "Authorization: Bearer $SUBSCRIPTION_TOKEN" \
@@ -134,11 +134,11 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 ### 从旧版升级
 
-沿用原数据库和 `CREDENTIAL_KEY`，现有应用 ID、已生效的订阅令牌和排队通知继续有效，旧任务按创建时保存的文案和页面投递。旧版仍在等待确认的订阅需在更新后的应用内重新点击「开启提醒」。更新 SDK 后，新建提醒只需 `content`，跳转和时间按条指定。已有调用方可继续使用原 `requestId` 去重。
+沿用原数据库和 `CREDENTIAL_KEY`，现有应用 ID、已生效的订阅令牌和排队通知继续有效，旧任务按创建时保存的文案和页面投递。旧版仍在等待确认的订阅需在更新后的应用内重新点击「开启提醒」。更新 SDK 后，`notify.remind({ content })` 会自动填写请求键。原先直接 POST 且省略 `requestId` 的客户端需要补上稳定的键，否则返回 HTTP 400。已有键的调用方继续沿用原值。
 
 ## 免费运营与后续定价
 
-首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。两次独立调用使用不同的键，或直接发送两个无键 HTTP 请求，成功创建两条提醒时占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
+首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。用不同键成功创建两条提醒时占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
 
 极光采用应用级接入凭据，并在免费和付费服务之间区分推送频率及能力。OneSignal 提供免费档，Growth 起价为每月 19 美元，移动推送按活跃用户计量。响铃首发按条计量，便于开发者在控制台预估消耗。[极光 REST API](https://docs.jiguang.cn/jpush/server/push/server_overview) · [OneSignal 定价](https://onesignal.com/pricing)
 

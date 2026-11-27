@@ -298,6 +298,7 @@ function guideContent(app) {
     'Authorization: Bearer <subscriptionToken>',
     '',
     '{',
+    '  "requestId": "focus-session-42-end",',
     '  "content": "该休息一下了"',
     '}',
   ].join('\n')
@@ -308,7 +309,7 @@ function guideContent(app) {
     '在 AIUI Studio 声明「Rokid 账号信息」权限，用户在 Rokid AI App 完成授权。将 SDK 放入应用 lib 目录。',
     '用户主动开启通知时调用 notify.subscribe()。SDK 将 accountId、一次性账号校验码 code 和 consent: true 一同 POST 到 subscriptions。校验通过后，SDK 为当前账号保存订阅令牌，可直接创建第一条业务提醒。',
     '需要跳转时，将提醒的目标页面加入智能体 app.json，并在该页的 schema.data.properties 中声明 reminderId、openCode 两个可选字符串。',
-    '发送纯文本只需提交 content。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
+    'SDK 发送纯文本可直接调用 notify.remind({ content })。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
   ]) steps.append(el('li', '', text))
   return el('section', 'panel', el('div', 'section-heading', el('h2', '', '在 AIUI 应用中接入'), download),
     steps, codeBox('notify.js · 初始化与订阅', moduleSource),
@@ -321,7 +322,7 @@ function guideContent(app) {
     ].join('\n')),
     codeBox('HTTP · 发送纯文本提醒', requestSnippet),
     el('p', 'note', '每次调用 notify.remind()，SDK 优先使用你传入的 requestId。省略时，SDK 在首次发送前生成唯一的键。网络中断、超时或 HTTP 408、502、503、504 时，SDK 用原键和请求内容最多再试一次。创建请求最终失败时，可从 err.requestId 取回该键。'),
-    el('p', 'note', '需要跨调用或重启后恢复时，请在首次提交前保存自己的 requestId 和请求内容，后续沿用原值。直接发送无键 HTTP 请求时，每次成功提交都会创建一条独立提醒。平台返回的 id 标识已创建的记录，投递进度可在控制台查看。'),
+    el('p', 'note', '直接调用 HTTP 时 requestId 必填，遗漏会返回 400，不创建提醒。为每次独立发送使用新键，需要重试或跨重启恢复时沿用首次保存的键和请求内容。平台返回的 id 标识已创建的记录，投递进度可在控制台查看。'),
     el('p', 'note', '调用 notify.cancel(reminder.id) 可取消排队中的提醒，调用 notify.unsubscribe() 可关闭当前账号的订阅。'))
 }
 

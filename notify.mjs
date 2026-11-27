@@ -207,7 +207,8 @@ function scheduleTime(value) {
 
 async function createReminder(ctx, app) {
   const data = await readObject(ctx)
-  const requestId = data.requestId === undefined ? null : validated(data.requestId, 128)
+  if (typeof data.requestId !== 'string' || !data.requestId.trim()) fail(400, 'request_id_required')
+  const requestId = validated(data.requestId, 128)
   const requested = scheduleTime(data.sendAt)
   const route = data.route == null || data.route === '' ? '' : pageRoute(data.route)
   const content = messageContent(data.content)
@@ -218,7 +219,7 @@ async function createReminder(ctx, app) {
   let created = false
   const row = transaction(db, () => {
     const subscription = authenticated(ctx, app)
-    const existing = requestId !== null && db.prepare('SELECT * FROM notify_reminders WHERE subscription_id=? AND request_id=?')
+    const existing = db.prepare('SELECT * FROM notify_reminders WHERE subscription_id=? AND request_id=?')
       .get(subscription.id, requestId)
     if (existing) {
       if (existing.requested_at !== requested || existing.route !== route ||
@@ -227,13 +228,11 @@ async function createReminder(ctx, app) {
     }
     consumeQuota(db, app.owner_id, ctx.config.monthlyQuota, now)
     const id = randomUUID()
-    // Legacy databases require a non-null key. ASCII record separator cannot occur in a valid caller key.
-    const storedKey = requestId ?? ('\u001e' + id)
     const sendAt = requested ? Date.parse(requested) : now
     db.prepare(`
       INSERT INTO notify_reminders(id,app_id,subscription_id,request_id,requested_at,content,route,created_at,send_at,next_at,open_code,parameters,status)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued')
-    `).run(id, app.id, subscription.id, storedKey, requested, content, route, now, sendAt, Math.max(now, sendAt), route ? secret() : '', parameters)
+    `).run(id, app.id, subscription.id, requestId, requested, content, route, now, sendAt, Math.max(now, sendAt), route ? secret() : '', parameters)
     created = true
     return { id, status: 'queued', send_at: sendAt }
   })
