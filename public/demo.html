@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f4f7f5">
+  <title>本地试送 · 响铃</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/demo.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header id="mast">
+    <div class="bar">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>响铃</a>
+      <nav class="nav" aria-label="平台导航"><a href="/" id="back">开发者控制台</a></nav>
+    </div>
+  </header>
+  <main id="main" class="workspace wrap" tabindex="-1">
+    <h1>本地通知试送</h1>
+    <p class="lead">用模拟眼镜接收当前应用的通知，测试订阅、定时和打开回执。</p>
+    <p id="gate" class="empty" role="status">正在读取演示应用…</p>
+    <div id="workspace" hidden>
+      <section class="section panel">
+        <label class="field" for="app">演示应用
+          <select class="button" id="app"></select>
+        </label>
+        <p id="consent-state" class="note"></p>
+        <div class="actions">
+          <span id="subscribe-action"><button class="button primary" type="button" id="subscribe">同意订阅并接收确认通知</button></span>
+          <span id="unsubscribe-action" hidden><button class="button" type="button" id="unsubscribe">退订通知</button></span>
+        </div>
+      </section>
+      <section class="section panel" aria-labelledby="inbox-title">
+        <div class="section-heading">
+          <h2 id="inbox-title">模拟眼镜收件箱</h2>
+          <button id="refresh" class="button small" type="button">刷新收件箱</button>
+        </div>
+        <div class="list" id="messages"></div>
+      </section>
+      <section id="composer" class="section panel" aria-labelledby="compose-title" hidden>
+        <h2 id="compose-title">创建提醒</h2>
+        <p class="empty" id="template"></p>
+        <form id="schedule-form" class="form">
+          <label class="field" for="when">定时发送时间（本地时间）
+            <input type="datetime-local" id="when" required>
+          </label>
+          <div class="actions">
+            <button id="now" class="button primary" type="button">立即提醒</button>
+            <button id="schedule" class="button" type="submit">创建定时提醒</button>
+          </div>
+        </form>
+      </section>
+      <section class="section panel" aria-labelledby="history-title">
+        <h2 id="history-title">试送记录</h2>
+        <div id="history" class="records"></div>
+      </section>
+    </div>
+    <p id="feedback" role="status" aria-live="polite"></p>
+  </main>
+  <noscript>请开启 JavaScript 以使用本地试送。</noscript>
+</body>
+</html>

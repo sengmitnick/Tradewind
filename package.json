@@ -1,0 +1,12 @@
+{
+  "name": "aiui-notify",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=24"},
+  "scripts": {
+    "demo": "node --env-file-if-exists=.env server.mjs --demo",
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test"
+  }
+}

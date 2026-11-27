@@ -1,0 +1,144 @@
+import http from 'node:http'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { initConsole, handleConsole } from './console.mjs'
+import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
+import { credentialVault, rokidProvider } from './provider.mjs'
+import { demoProvider, handleDemo } from './demo.mjs'
+
+const root = dirname(fileURLToPath(import.meta.url))
+
+export function readConfig(env = process.env, demo = false) {
+  const port = Number(env.PORT || 4387)
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw Error('Invalid PORT')
+  const origin = demo ? 'http://127.0.0.1:' + port : env.PUBLIC_ORIGIN
+  if (!demo && (!origin || !env.WECHAT_APP_ID || !env.WECHAT_APP_SECRET || !env.CREDENTIAL_KEY)) {
+    throw Error('Configure PUBLIC_ORIGIN, WECHAT_APP_ID, WECHAT_APP_SECRET and CREDENTIAL_KEY in .env (or run npm run demo)')
+  }
+  const base = new URL(origin)
+  if (base.origin !== origin || (!demo && base.protocol !== 'https:')) throw Error('PUBLIC_ORIGIN must be an HTTPS origin without a path')
+  const key = demo ? randomBytes(32) : Buffer.from(env.CREDENTIAL_KEY, 'base64')
+  if (key.length !== 32) throw Error('CREDENTIAL_KEY must decode to 32 bytes')
+  return {
+    demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
+    wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
+    dbPath: resolve(root, 'data', demo ? 'demo.sqlite' : 'notify.sqlite'),
+    monthlyQuota: 1000, maxApps: 3,
+  }
+}
+
+function httpError(status, code) { return Object.assign(new Error(code), { status, code }) }
+
+async function readJSON(req) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw httpError(415, 'json_required')
+  }
+  const limit = 16 * 1024
+  if (Number(req.headers['content-length']) > limit) throw httpError(413, 'request_too_large')
+  const parts = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) throw httpError(413, 'request_too_large')
+    parts.push(chunk)
+  }
+  try { return JSON.parse(Buffer.concat(parts).toString('utf8')) }
+  catch { throw httpError(400, 'invalid_json') }
+}
+
+const files = new Map([
+  ['/', ['public/index.html', 'text/html']],
+  ['/app.js', ['public/app.js', 'text/javascript']],
+  ['/style.css', ['public/style.css', 'text/css']],
+  ['/sdk/notify.js', ['sdk/notify.js', 'text/javascript']],
+  ['/demo', ['public/demo.html', 'text/html']],
+  ['/demo.js', ['public/demo.js', 'text/javascript']],
+])
+
+export function createService(config, { fetchImpl = fetch, worker = true } = {}) {
+  if (config.dbPath !== ':memory:') mkdirSync(dirname(config.dbPath), { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(config.dbPath)
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON')
+  const vault = credentialVault(config.key)
+  // Refuse to start the worker if existing credentials cannot be decrypted.
+  if (!config.demo) {
+    db.exec('CREATE TABLE IF NOT EXISTS vault_check(id INTEGER PRIMARY KEY CHECK(id=1), sample TEXT NOT NULL)')
+    db.prepare('INSERT OR IGNORE INTO vault_check VALUES (1,?)').run(vault.seal('aiui-notify'))
+    try {
+      if (vault.open(db.prepare('SELECT sample FROM vault_check WHERE id=1').get().sample) !== 'aiui-notify') throw Error()
+    } catch {
+      db.close()
+      throw Error('CREDENTIAL_KEY does not match this database')
+    }
+  }
+  initConsole(db)
+  initNotify(db)
+  const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
+  const shared = { db, config, provider, fetchImpl, ...vault,
+    usage: owner => usage(db, owner, config.monthlyQuota), deliveries: owner => deliveries(db, owner) }
+
+  const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, async (req, res) => {
+    function json(status, data) {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(data))
+    }
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    try {
+      if (config.demo && req.headers.host !== new URL(config.origin).host) throw httpError(403, 'loopback_only')
+      const url = new URL(req.url, config.origin)
+      if (url.pathname.startsWith('/v1/')) {
+        // Only device endpoints accept cross-origin requests. They ignore web sessions.
+        res.setHeader('Access-Control-Allow-Origin', '*')
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Authorization, Content-Type' })
+          return res.end()
+        }
+      }
+      const ctx = { ...shared, req, res, url, json, body: () => readJSON(req) }
+      if (req.method === 'GET' && url.pathname === '/healthz') return json(200, { ok: true })
+      if (await handleConsole(ctx) || await handleNotify(ctx) || handleDemo(ctx)) return
+      const file = files.get(url.pathname)
+      if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
+        const asset = readFileSync(resolve(root, file[0]))
+        res.writeHead(200, { 'Content-Type': file[1] + '; charset=utf-8' })
+        res.end(asset)
+      } else json(404, { error: 'not_found' })
+    } catch (error) {
+      if (!res.headersSent) json(error.status || 500, { error: error.status ? error.code : 'internal_error' })
+      if (!error.status) console.error('Request failed:', error.name, error.code || 'internal_error')
+    }
+  })
+
+  let pending
+  const timer = worker && setInterval(() => {
+    if (!pending) {
+      pending = tick(shared).catch(() => console.error('Delivery worker iteration failed')).finally(() => { pending = null })
+    }
+  }, 1000)
+  timer?.unref?.()
+  return { server, tick: () => tick(shared), async stop() {
+    clearInterval(timer)
+    if (server.listening) await new Promise(resolve => server.close(resolve))
+    await pending
+    db.close()
+  } }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const config = readConfig(process.env, process.argv.includes('--demo'))
+    const service = createService(config)
+    service.server.listen(config.port, config.host, () =>
+      console.log('AIUI Notify ' + (config.demo ? '(local simulator) ' : '') + config.origin))
+    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => service.stop().catch(() => { process.exitCode = 1 }))
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
+}
