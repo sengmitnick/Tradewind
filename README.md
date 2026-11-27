@@ -59,7 +59,7 @@ await notify.subscribe()
 // 即时纯文本提醒，用户在眼镜上直接阅读。
 await notify.remind({ content: '这一轮专注结束了，休息一下。' })
 
-// 同一笔课程预约使用稳定的 requestId，网络超时后可按原样重试。
+// 需要跨会话恢复时，使用首次提交前已持久化的业务键和预约内容。
 const reminder = await notify.remind({
   requestId: 'lesson-42-evening',
   content: '今晚的第 42 课可以练习了。',
@@ -70,6 +70,10 @@ const reminder = await notify.remind({
 
 // 保存 reminder.id，以便用户稍后取消这条预约。
 ```
+
+每次调用 `notify.remind()`，SDK 优先使用传入的 `requestId`。省略时，SDK 在首次发出创建请求前生成唯一的键。网络中断、单次请求超过 10 秒、成功响应缺失通知 ID，或收到 HTTP 408、502、503、504 时，SDK 最多自动重试一次，两次请求使用相同的键及内容。若响应带有 `Retry-After`，SDK 将等待要求交给调用方处理。创建请求最终报错时，可从 `err.requestId` 取回本次使用的键。
+
+对于需要跨调用或应用重启后恢复的课程预约，在第一次提交前将该业务的 `requestId` 和原请求内容一同保存。恢复后用同一键重发，成功响应中的 `id` 是平台提醒记录的标识。创建去重作用于平台记录。投递进度以控制台状态为准。
 
 用户取消某条预约时调用 `await notify.cancel(reminder.id)`。关闭当前应用的全部提醒时调用 `await notify.unsubscribe()`。
 
@@ -99,7 +103,7 @@ const reminder = await notify.remind({
 
 `content` 为必填非空文本，最多 256 个 Unicode 码点。`sendAt` 采用含时区的 ISO 8601 时间，省略时即时入队。`parameters` 是 JSON 对象，序列化后的 UTF-8 数据最多 2 KiB。传入非空参数时必须同时提供 `route`。平台会补充 `reminderId` 和 `openCode`，请为业务字段使用其他名称。
 
-`requestId` 是可选的重试去重键。省略时，每次成功提交都会创建独立提醒并返回新的 `id`，即使两次请求的内容相同。业务需要在网络超时后安全重试时，为这次动作保存一个稳定的 `requestId`，重试时使用同一键和原请求内容。
+直接调用 HTTP 时可省略 `requestId`。服务端将每个无键 POST 作为独立的创建请求，即使文案相同，每次创建成功也会返回新的提醒 `id`。自行实现重试的客户端可以在首次 POST 前生成并保存去重键，重发时提交相同的键和内容。
 
 直接使用 HTTP 联调时，从已获用户同意的设备读取当前 `accountId` 和新生成的 `code`，分别放入环境变量 `ROKID_ACCOUNT_ID`、`ROKID_ACCOUNT_CODE`。下面用 `jq` 构造订阅请求，并将返回的令牌留在本次 shell 会话中。`NOTIFY_ORIGIN` 是平台服务地址，`APP_ID` 是平台分配的 App ID。
 
@@ -134,7 +138,7 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 ## 免费运营与后续定价
 
-首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。省略 `requestId` 时，连续提交两次相同文案并成功创建两条提醒，占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
+首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。两次独立调用使用不同的键，或直接发送两个无键 HTTP 请求，成功创建两条提醒时占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
 
 极光采用应用级接入凭据，并在免费和付费服务之间区分推送频率及能力。OneSignal 提供免费档，Growth 起价为每月 19 美元，移动推送按活跃用户计量。响铃首发按条计量，便于开发者在控制台预估消耗。[极光 REST API](https://docs.jiguang.cn/jpush/server/push/server_overview) · [OneSignal 定价](https://onesignal.com/pricing)
 

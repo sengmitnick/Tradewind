@@ -40,10 +40,17 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   assert.notEqual(app.id, app.agentId)
   const sim = '/demo/apps/' + app.id
   const hooks = new Map()
+  let observeReminderResponse
   const client = createNotifyClient({ origin: config.origin, appId: app.id,
     storage: { getItem: k => hooks.get(k), setItem: (k, v) => hooks.set(k, v), removeItem: k => hooks.delete(k) },
     getProfile: () => consolePost(sim + '/profile'),
-    fetchImpl: (url, init) => fetch(url, { ...init, headers: { ...init.headers, Connection: 'close' } }),
+    fetchImpl: async (url, init) => {
+      const res = await fetch(url, { ...init, headers: { ...init.headers, Connection: 'close' } })
+      if (observeReminderResponse && new URL(url).pathname.endsWith('/reminders')) {
+        await observeReminderResponse(res, JSON.parse(init.body))
+      }
+      return res
+    },
   })
   assert.deepEqual(await client.subscribe(), { subscribed: true })
   assert.deepEqual(await consolePost(sim + '/inbox'), [])
@@ -53,7 +60,33 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   assert.equal((await client.remind(request)).id, scheduled.id)
   const second = { content: '复习上周的错题', route: 'pages/review/index',
     parameters: { day: 'sunday' } }
+  const attempts = []
+  observeReminderResponse = async (response, body) => {
+    const result = await response.clone().json()
+    attempts.push({ status: response.status, createdId: result.id, requestId: body.requestId })
+    // The server has committed and emitted 201. The SDK never sees the first response.
+    if (attempts.length === 1) throw new TypeError('simulated dropped response')
+  }
   const review = await client.remind(second)
+  assert.deepEqual(attempts.map(a => a.status), [201, 200])
+  assert.ok(attempts[0].requestId)
+  assert.equal(attempts[0].requestId, attempts[1].requestId)
+  assert.ok(attempts.every(a => a.createdId === review.id))
+  const repeatedReview = await client.remind(second)
+  assert.deepEqual(attempts.map(a => a.status), [201, 200, 201])
+  assert.notEqual(attempts[2].requestId, attempts[0].requestId)
+  assert.notEqual(repeatedReview.id, review.id)
+  // An explicit business key with changed content receives a permanent 409.
+  await assert.rejects(client.remind({ ...request, content: '不同的课程' }), { status: 409 })
+  assert.deepEqual(attempts.map(a => a.status), [201, 200, 201, 409])
+  let lostResponses = 0
+  observeReminderResponse = async res => {
+    assert.equal(res.status, 200)
+    if (++lostResponses <= 2) throw new TypeError('simulated repeated transport failure')
+  }
+  await assert.rejects(client.remind(request))
+  assert.equal(lostResponses, 2)
+  observeReminderResponse = undefined
   const textOnly = await client.remind({ content: '今日练习已完成' })
   assert.ok(textOnly.id)
   assert.notEqual(textOnly.id, review.id)
@@ -63,8 +96,10 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   await service.stop()
   service = null
   await start(port)
-  assert.equal(await service.tick(), 3)
+  assert.equal(await service.tick(), 4)
   const inbox = await consolePost(sim + '/inbox')
+  const reviewIds = inbox.filter(m => m.content === second.content).map(m => m.messageId).sort()
+  assert.deepEqual(reviewIds, [review.id, repeatedReview.id].sort())
   const plain = inbox.find(m => m.messageId === textOnly.id)
   assert.equal(plain.content, '今日练习已完成')
   assert.ok(!plain.route && !plain.params?.openCode)
@@ -79,8 +114,8 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   assert.equal(delivered.params.lessonId, 3)
   assert.equal((await client.opened(delivered.params.reminderId, delivered.params.openCode)).status, 'opened')
   const summary = await (await fetch(config.origin + '/api/console', { headers: { Cookie: cookie } })).json()
-  assert.equal(summary.usage.used, 4)
-  assert.deepEqual(summary.deliveries.map(r => r.status).sort(), ['cancelled', 'opened', 'sent', 'sent'])
+  assert.equal(summary.usage.used, 5)
+  assert.deepEqual(summary.deliveries.map(r => r.status).sort(), ['cancelled', 'opened', 'sent', 'sent', 'sent'])
   await client.unsubscribe()
   await assert.rejects(client.remind({ ...request, requestId: 'after-unsubscribe' }), /subscription_required/)
   const preflight = await fetch(config.origin + '/v1/apps/' + app.id + '/reminders', { method: 'OPTIONS' })

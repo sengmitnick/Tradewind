@@ -320,7 +320,8 @@ function guideContent(app) {
       '})',
     ].join('\n')),
     codeBox('HTTP · 发送纯文本提醒', requestSnippet),
-    el('p', 'note', '平台为每条新建提醒生成 id 并在响应中返回。需要在网络重试时去重，可在首次提交时传入自己的 requestId，重发时沿用该值和相同的请求内容。省略 requestId 时，每次提交都会创建新提醒。'),
+    el('p', 'note', '每次调用 notify.remind()，SDK 优先使用你传入的 requestId。省略时，SDK 在首次发送前生成唯一的键。网络中断、超时或 HTTP 408、502、503、504 时，SDK 用原键和请求内容最多再试一次。创建请求最终失败时，可从 err.requestId 取回该键。'),
+    el('p', 'note', '需要跨调用或重启后恢复时，请在首次提交前保存自己的 requestId 和请求内容，后续沿用原值。直接发送无键 HTTP 请求时，每次成功提交都会创建一条独立提醒。平台返回的 id 标识已创建的记录，投递进度可在控制台查看。'),
     el('p', 'note', '调用 notify.cancel(reminder.id) 可取消排队中的提醒，调用 notify.unsubscribe() 可关闭当前账号的订阅。'))
 }
 
