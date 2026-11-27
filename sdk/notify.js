@@ -42,8 +42,9 @@ export function createNotifyClient({ origin, appId, storage, getProfile, fetchIm
       storage.setItem(key(accountId, 'token'), result.subscriptionToken)
       return { subscribed: true }
     },
-    async remind({ requestId, content, route, parameters, sendAt }) {
-      return (await authorized('reminders', { requestId, content, route, parameters, sendAt })).result
+    // Reuse requestId when retrying the same business action. The server assigns result.id.
+    async remind({ content, route, parameters, sendAt, requestId }) {
+      return (await authorized('reminders', { content, route, parameters, sendAt, requestId })).result
     },
     async cancel(id) {
       return (await authorized('reminders/' + encodeURIComponent(id) + '/cancel')).result

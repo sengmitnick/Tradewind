@@ -182,7 +182,7 @@ byId('reminder-form').addEventListener('submit', event => {
   const content = byId('content').value.trim()
   if (route && !validRoute(route)) return say(errors.invalid_route)
   if (!content || content.length > 256) return say(errors.invalid_content)
-  const reminder = { requestId: crypto.randomUUID(), content }
+  const reminder = { content }
   if (route) reminder.route = route
   const raw = byId('parameters').value.trim()
   if (raw) {

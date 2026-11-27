@@ -107,7 +107,7 @@ function plan() {
     el('div', 'plan-details',
       el('p', '', el('strong', 'stat', nfmt.format(model.usage.limit)), '条通知 / 月'),
       el('p', '', el('strong', 'stat', String(model.maxApps ?? 3)), '个应用 / 开发者'),
-      el('p', 'note', '所有应用共用额度，按 UTC 自然月重置。每次新建业务提醒计 1 条。订阅免费，重复请求和投递重试不重复计量。额度用完后暂停新增，无自动扣费。')))
+      el('p', 'note', '所有应用共用额度，按 UTC 自然月重置。每次新建业务提醒计 1 条。订阅免费，使用相同 requestId 重发同一请求只计一次，平台投递重试不另计。额度用完后暂停新增，无自动扣费。')))
 }
 
 function home() {
@@ -298,7 +298,6 @@ function guideContent(app) {
     'Authorization: Bearer <subscriptionToken>',
     '',
     '{',
-    '  "requestId": "break-reminder-001",',
     '  "content": "该休息一下了"',
     '}',
   ].join('\n')
@@ -309,20 +308,20 @@ function guideContent(app) {
     '在 AIUI Studio 声明「Rokid 账号信息」权限，用户在 Rokid AI App 完成授权。将 SDK 放入应用 lib 目录。',
     '用户主动开启通知时调用 notify.subscribe()。SDK 将 accountId、一次性账号校验码 code 和 consent: true 一同 POST 到 subscriptions。校验通过后，SDK 为当前账号保存订阅令牌，可直接创建第一条业务提醒。',
     '需要跳转时，将提醒的目标页面加入智能体 app.json，并在该页的 schema.data.properties 中声明 reminderId、openCode 两个可选字符串。',
-    '发送纯文本时提交 requestId 和 content 即可。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。重试请复用原请求及 requestId。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
+    '发送纯文本只需提交 content。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
   ]) steps.append(el('li', '', text))
   return el('section', 'panel', el('div', 'section-heading', el('h2', '', '在 AIUI 应用中接入'), download),
     steps, codeBox('notify.js · 初始化与订阅', moduleSource),
     codeBox('SDK · 发送带跳转的提醒', [
-      'await notify.remind({',
-      "  requestId: 'practice-reminder-001',",
+      'const reminder = await notify.remind({',
       "  content: '继续上次的练习',",
       "  route: 'pages/lesson/index',",
       "  parameters: { lessonId: '42' }",
       '})',
     ].join('\n')),
     codeBox('HTTP · 发送纯文本提醒', requestSnippet),
-    el('p', 'note', 'SDK 也支持 notify.cancel(id) 取消排队中的提醒，以及 notify.unsubscribe() 关闭当前账号的订阅。'))
+    el('p', 'note', '平台为每条新建提醒生成 id 并在响应中返回。需要在网络重试时去重，可在首次提交时传入自己的 requestId，重发时沿用该值和相同的请求内容。省略 requestId 时，每次提交都会创建新提醒。'),
+    el('p', 'note', '调用 notify.cancel(reminder.id) 可取消排队中的提醒，调用 notify.unsubscribe() 可关闭当前账号的订阅。'))
 }
 
 function detail(app) {

@@ -51,10 +51,12 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
     parameters: { lessonId: 3 } }
   const scheduled = await client.remind(request)
   assert.equal((await client.remind(request)).id, scheduled.id)
-  const second = { requestId: 'practice-review', content: '复习上周的错题', route: 'pages/review/index',
+  const second = { content: '复习上周的错题', route: 'pages/review/index',
     parameters: { day: 'sunday' } }
   const review = await client.remind(second)
-  const textOnly = await client.remind({ requestId: 'practice-summary', content: '今日练习已完成' })
+  const textOnly = await client.remind({ content: '今日练习已完成' })
+  assert.ok(textOnly.id)
+  assert.notEqual(textOnly.id, review.id)
   const future = await client.remind({ ...request, requestId: 'tomorrow', sendAt: new Date(Date.now() + 86400000).toISOString() })
   assert.equal((await client.cancel(future.id)).status, 'cancelled')
   const port = service.server.address().port

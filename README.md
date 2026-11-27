@@ -27,7 +27,7 @@ node server.mjs --demo
 
 1. 在 AIUI Studio 声明「Rokid 账号信息」并填写用途、用户协议和隐私政策，发布权限配置。用户在 Rokid AI App 完成三方服务授权。[Rokid 账号授权说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
 2. 将 [sdk/notify.js](sdk/notify.js) 复制到智能体的 `lib` 目录。控制台也提供同一文件下载。
-3. 在应用内提供「开启提醒」和「关闭提醒」。用户点击开启时调用 `await notify.subscribe()`。SDK 通过 `getProfile()` 取得当前 Rokid 账号的 `accountId` 和一次性 `code`，随 `consent: true` 一次提交；平台用该应用登记的 SK 向 Rokid 校验，成功即返回 `subscriptionToken`。SDK 将令牌保存到该应用、该账号的本机存储。订阅无需页面、确认通知或二次点击，也不占用通知额度。如果 Rokid 返回授权提示，应展示给用户。
+3. 在应用内提供「开启提醒」和「关闭提醒」。用户点击开启时调用 `await notify.subscribe()`。SDK 通过 `getProfile()` 取得当前 Rokid 账号的 `accountId` 和一次性 `code`，随 `consent: true` 一次提交。平台用该应用登记的 SK 向 Rokid 校验，成功即返回 `subscriptionToken`。SDK 将令牌保存到该应用、该账号的本机存储，`subscribe()` 向调用者返回 `{ subscribed: true }`。订阅无需页面、确认通知或二次点击，也不占用通知额度。如果 Rokid 返回授权提示，应展示给用户。
 4. 在要发送提醒的业务动作中调用 `notify.remind()`，每条请求都传入本次的 `content`。只需提醒用户时发送纯文本；需要打开应用页面时再传 `route` 和所需业务参数。[Rokid 通知下发说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/5-cloud/notifications.md)
 
 Rokid 的 `checkAccountCode` 校验账号与校验码签发智能体的开发者归属。一次性校验码有效期为 5 分钟。接口没有提供独立的第三方 `agentId` 认证结果。同一开发者有多个智能体时，响铃按请求中的平台 App ID 隔离订阅令牌和投递队列。再次订阅同一应用与账号会换发令牌。[Rokid 服务端校验说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
@@ -51,18 +51,15 @@ export const notify = createNotifyClient({
 })
 ```
 
-用户点击「开启提醒」后调用一次订阅。下例中的每个 `requestId` 代表一个独立的业务动作；网络重试时保留原值及消息内容。
+用户点击「开启提醒」后调用一次订阅。发送即时纯文本时只需提供 `content`，平台在响应的 `id` 字段返回提醒 ID。
 
 ```js
 await notify.subscribe()
 
 // 即时纯文本提醒，用户在眼镜上直接阅读。
-await notify.remind({
-  requestId: 'focus-session-42-end',
-  content: '这一轮专注结束了，休息一下。',
-})
+await notify.remind({ content: '这一轮专注结束了，休息一下。' })
 
-// 针对用户选择的时间登记预约，点击通知时打开对应课程。
+// 同一笔课程预约使用稳定的 requestId，网络超时后可按原样重试。
 const reminder = await notify.remind({
   requestId: 'lesson-42-evening',
   content: '今晚的第 42 课可以练习了。',
@@ -71,12 +68,10 @@ const reminder = await notify.remind({
   parameters: { lessonId: '42' },
 })
 
-// 用户取消预约时调用。
-await notify.cancel(reminder.id)
-
-// 用户关闭该应用提醒时调用。
-await notify.unsubscribe()
+// 保存 reminder.id，以便用户稍后取消这条预约。
 ```
+
+用户取消某条预约时调用 `await notify.cancel(reminder.id)`。关闭当前应用的全部提醒时调用 `await notify.unsubscribe()`。
 
 如需跳转，将本次 `route` 注册到智能体的 `app.json`。在目标页 `<script def>` 的 `schema.data.properties` 声明本条通知需要的业务字段，以及平台用于打开回执的两个可选字符串。
 
@@ -97,20 +92,33 @@ await notify.unsubscribe()
 | 路径 | 请求体 | 鉴权和结果 |
 | --- | --- | --- |
 | `/subscriptions` | `{accountId, code, consent: true}` | 校验 Rokid 一次性账号码，成功返回 `{subscriptionToken}` |
-| `/reminders` | `{requestId, content, route?, parameters?, sendAt?}` | Bearer。201 返回 `id,status,sendAt`；重试同一请求返回原记录。复用 ID 时变更文案、页面、参数或发送时间返回 409 |
+| `/reminders` | `{content, sendAt?, route?, parameters?, requestId?}` | Bearer。新建返回 201 和 `{id,status,sendAt}`。同一订阅用相同 `requestId` 重试原请求时返回 200 和原记录，变更文案、页面、参数或时间则返回 409 |
 | `/reminders/{id}/cancel` | `{}` | Bearer。取消排队中的提醒 |
 | `/reminders/{id}/opened` | `{openCode}` | Bearer 和随通知传入页面的点击凭据。仅带页面的提醒支持打开回执 |
 | `/unsubscribe` | `{}` | Bearer。撤销令牌、取消待发送提醒并停止后续重试。已经发往云端的请求可能完成 |
 
-`content` 为必填非空文本，最多 256 个 Unicode 码点。`sendAt` 采用含时区的 ISO 8601 时间，省略时即时入队。`parameters` 是 JSON 对象，序列化后的 UTF-8 数据最多 2 KiB；传入非空参数时必须同时提供 `route`。平台会补充 `reminderId` 和 `openCode`，请为业务字段使用其他名称。
+`content` 为必填非空文本，最多 256 个 Unicode 码点。`sendAt` 采用含时区的 ISO 8601 时间，省略时即时入队。`parameters` 是 JSON 对象，序列化后的 UTF-8 数据最多 2 KiB。传入非空参数时必须同时提供 `route`。平台会补充 `reminderId` 和 `openCode`，请为业务字段使用其他名称。
 
-下例从环境读取平台地址、App ID 和 SDK 已获取的订阅令牌。第一条发送纯文本。第二条发送带课程参数的页面通知。
+`requestId` 是可选的重试去重键。省略时，每次成功提交都会创建独立提醒并返回新的 `id`，即使两次请求的内容相同。业务需要在网络超时后安全重试时，为这次动作保存一个稳定的 `requestId`，重试时使用同一键和原请求内容。
+
+直接使用 HTTP 联调时，从已获用户同意的设备读取当前 `accountId` 和新生成的 `code`，分别放入环境变量 `ROKID_ACCOUNT_ID`、`ROKID_ACCOUNT_CODE`。下面用 `jq` 构造订阅请求，并将返回的令牌留在本次 shell 会话中。`NOTIFY_ORIGIN` 是平台服务地址，`APP_ID` 是平台分配的 App ID。
+
+```sh
+SUBSCRIPTION_TOKEN=$(
+  jq -nc '{accountId: env.ROKID_ACCOUNT_ID, code: env.ROKID_ACCOUNT_CODE, consent: true}' |
+    curl --fail-with-body -sS -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/subscriptions" \
+      -H 'Content-Type: application/json' --data-binary @- |
+    jq -er '.subscriptionToken'
+)
+```
+
+第一条请求仅传文案。第二条发送带课程参数的页面通知，使用可重试的业务键。
 
 ```sh
 curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
   -H "Authorization: Bearer $SUBSCRIPTION_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"requestId":"focus-session-42-end","content":"这一轮专注结束了，休息一下。"}'
+  -d '{"content":"这一轮专注结束了，休息一下。"}'
 
 curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
   -H "Authorization: Bearer $SUBSCRIPTION_TOKEN" \
@@ -122,11 +130,11 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 ### 从旧版升级
 
-沿用原数据库和 `CREDENTIAL_KEY`，现有应用 ID、已生效的订阅令牌和排队通知继续有效，旧任务按创建时保存的文案和页面投递。旧版仍在等待确认的订阅需在更新后的应用内重新点击「开启提醒」。更新 SDK 后，新建每条提醒都要显式传入 `content`，按需传 `route` 和 `parameters`。
+沿用原数据库和 `CREDENTIAL_KEY`，现有应用 ID、已生效的订阅令牌和排队通知继续有效，旧任务按创建时保存的文案和页面投递。旧版仍在等待确认的订阅需在更新后的应用内重新点击「开启提醒」。更新 SDK 后，新建提醒只需 `content`，跳转和时间按条指定。已有调用方可继续使用原 `requestId` 去重。
 
 ## 免费运营与后续定价
 
-首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。订阅、退订、幂等重放、投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
+首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。省略 `requestId` 时，连续提交两次相同文案并成功创建两条提醒，占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
 
 极光采用应用级接入凭据，并在免费和付费服务之间区分推送频率及能力。OneSignal 提供免费档，Growth 起价为每月 19 美元，移动推送按活跃用户计量。响铃首发按条计量，便于开发者在控制台预估消耗。[极光 REST API](https://docs.jiguang.cn/jpush/server/push/server_overview) · [OneSignal 定价](https://onesignal.com/pricing)
 

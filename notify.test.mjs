@@ -323,3 +323,25 @@ test('text-only reminder is delivered after restart without navigation or an ope
   assert.equal((await schedule({})).status, 'sent')
   assert.equal(usage(restored, 'one', 100).used, 2)
 })
+
+test('omitting requestId always creates and meters an independent reminder with a platform-generated id', async t => {
+  const { ctx, post, enroll, sent } = setup(t, 3)
+  const token = await enroll('alpha')
+  const body = { content: '喝水' }
+  const send = data => post('alpha', 'reminders', data, token)
+  const [first, second] = await Promise.all([send(body), send(body)])
+  assert.notEqual(first.id, second.id)
+  assert.deepEqual(Object.keys(first).sort(), ['id', 'sendAt', 'status'])
+  assert.equal(usage(ctx.db, 'one', 3).used, 2)
+  const key = ctx.db.prepare('SELECT request_id FROM notify_reminders WHERE id=?').get(first.id).request_id
+  await assert.rejects(send({ ...body, requestId: key }), { status: 400 })
+  const withKey = { ...body, requestId: first.id }
+  const third = await send(withKey)
+  assert.notEqual(third.id, first.id)
+  assert.equal((await send(withKey)).id, third.id)
+  await assert.rejects(send({ ...withKey, content: '起身' }), { code: 'idempotency_conflict' })
+  await assert.rejects(send(body), { code: 'monthly_quota_exceeded' })
+  assert.equal(usage(ctx.db, 'one', 3).used, 3)
+  assert.equal(await tick(ctx), 3)
+  assert.deepEqual(new Set(sent.map(s => s.id)), new Set([first.id, second.id, third.id]))
+})
