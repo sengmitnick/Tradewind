@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { initNotify, handleNotify, tick, usage, deliveries } from './notify.mjs'
+
+const reminder = { content: 'Activity starts soon', route: 'pages/activity/detail' }
 
 function setup(t, quota = 100) {
   const db = new DatabaseSync(':memory:')
@@ -32,56 +37,50 @@ function setup(t, quota = 100) {
   }
   const grant = (app, account = 'u') => post(app, 'subscriptions', { accountId: account, code: 'rokid-proof', consent: true })
   async function enroll(app, account = 'u') {
-    const result = await grant(app, account)
-    const { params } = sent.findLast(call => call.id === result.challengeId)
-    return (await post(app, 'confirm', params)).subscriptionToken
+    return (await grant(app, account)).subscriptionToken
   }
   return { ctx, post, grant, enroll, sent }
 }
 
-test('device must verify, receive the app-specific challenge and confirm before its token is issued', async t => {
-  const { ctx, post, grant, sent } = setup(t)
-  await assert.rejects(post('alpha', 'subscriptions', { accountId: 'u', code: 'bad', consent: true }), { status: 403 })
+test('consent and upstream verification directly issue a rotating app-scoped token without sending or reserving quota', async t => {
+  const { ctx, post, grant, sent } = setup(t, 1)
+  const input = { accountId: 'u', code: 'rokid-proof', consent: true }
+  await assert.rejects(post('alpha', 'subscriptions', { ...input, consent: false }), { code: 'consent_required' })
+  await assert.rejects(post('alpha', 'subscriptions', { ...input, code: 'bad' }), { status: 403 })
+  const { subscriptionToken, status, ...other } = await grant('alpha')
+  assert.equal(status, 200)
+  assert.deepEqual(other, {})
+  assert.match(subscriptionToken, /^[A-Za-z0-9_-]{43}$/)
   assert.equal(sent.length, 0)
-  const { challengeId, ...result } = await grant('alpha')
-  assert.deepEqual(result, { status: 202 })
-  assert.deepEqual(await grant('alpha'), { status: 202, challengeId })
-  assert.equal(sent.length, 1)
-  const { params } = sent[0]
-  assert.equal(params.challengeId, challengeId)
-  assert.notEqual(params.confirmationCode, challengeId)
-  await assert.rejects(post('beta', 'confirm', params), { status: 403 })
-  await assert.rejects(post('alpha', 'confirm', { challengeId, confirmationCode: 'invalid' }), { status: 403 })
-  const { subscriptionToken } = await post('alpha', 'confirm', params)
-  await assert.rejects(post('alpha', 'confirm', params), { status: 403 })
-  await assert.rejects(post('beta', 'reminders', { requestId: 'x' }, subscriptionToken), { status: 401 })
-  const newChallenge = await grant('alpha')
-  assert.notEqual(newChallenge.challengeId, challengeId)
-  await post('alpha', 'reminders', { requestId: 'x' }, subscriptionToken)
-  const rotated = await post('alpha', 'confirm', sent.at(-1).params)
+  assert.equal(usage(ctx.db, 'one', 1).used, 0)
+  await assert.rejects(post('beta', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
+  const original = await post('alpha', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken)
+  const rotated = await grant('alpha')
   assert.notEqual(rotated.subscriptionToken, subscriptionToken)
-  await assert.rejects(post('alpha', 'reminders', { requestId: 'y' }, subscriptionToken), { status: 401 })
-  assert.equal(usage(ctx.db, 'one', 100).used, 3)
+  await assert.rejects(post('alpha', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
+  const replay = await post('alpha', 'reminders', { ...reminder, requestId: 'x' }, rotated.subscriptionToken)
+  assert.equal(replay.id, original.id)
+  assert.equal(usage(ctx.db, 'one', 1).used, 1)
 })
 
-test('idempotent concurrent creation, immutable server template, scoped cancellation, and shared owner quota', async t => {
-  const { ctx, post, enroll, sent } = setup(t, 4)
+test('idempotent concurrent creation, per-request snapshot, scoped cancellation, and shared owner quota', async t => {
+  const { ctx, post, enroll, sent } = setup(t, 2)
   const a = await enroll('alpha')
   const b = await enroll('beta')
-  const data = { requestId: 'event', content: 'arbitrary', route: 'another', accountId: 'other' }
+  const data = { ...reminder, requestId: 'event', parameters: { session: 10 }, accountId: 'other' }
   const pair = await Promise.all([post('alpha', 'reminders', data, a), post('alpha', 'reminders', data, a)])
   assert.deepEqual(pair.map(r => r.status === 'queued'), [true, true])
   assert.equal(pair[0].id, pair[1].id)
   const id = pair[0].id
   await assert.rejects(post('alpha', 'reminders', { ...data, sendAt: new Date().toISOString() }, a), { status: 409 })
   await assert.rejects(post('beta', 'reminders/' + id + '/cancel', {}, b), { status: 404 })
-  const future = await post('beta', 'reminders', { requestId: 'event', sendAt: '2099-01-01T12:22:00Z' }, b)
-  await assert.rejects(post('alpha', 'reminders', { requestId: 'over quota' }, a), { status: 429 })
-  assert.equal(usage(ctx.db, 'two', 4).used, 0)
+  const future = await post('beta', 'reminders', { ...reminder, requestId: 'event', sendAt: '2099-01-01T12:22:00Z' }, b)
+  await assert.rejects(post('alpha', 'reminders', { ...reminder, requestId: 'over quota' }, a), { status: 429 })
+  assert.equal(usage(ctx.db, 'two', 2).used, 0)
   assert.equal(await tick(ctx), 1)
   const { openCode } = sent.at(-1).params
   assert.match(openCode, /^[A-Za-z0-9_-]{43}$/)
-  assert.deepEqual(sent.at(-1), { app: 'alpha', account: 'u', id, content: 'A reminder', route: 'pages/start', params: { reminderId: id, openCode } })
+  assert.deepEqual(sent.at(-1), { app: 'alpha', account: 'u', id, ...reminder, params: { session: 10, reminderId: id, openCode } })
   assert.ok(!JSON.stringify([pair, deliveries(ctx.db, 'one')]).includes(openCode))
   await assert.rejects(post('alpha', 'reminders/' + id + '/opened', {}, a), { status: 400 })
   await assert.rejects(post('alpha', 'reminders/' + id + '/opened', { openCode: id }, a), { status: 403 })
@@ -90,7 +89,7 @@ test('idempotent concurrent creation, immutable server template, scoped cancella
   assert.equal(opened.status, 'opened')
   assert.equal((await post('alpha', 'reminders/' + id + '/opened', { openCode }, a)).status, 'opened')
   assert.equal((await post('beta', 'reminders/' + future.id + '/cancel', {}, b)).status, 'cancelled')
-  assert.equal(usage(ctx.db, 'one', 4).used, 4)
+  assert.equal(usage(ctx.db, 'one', 2).used, 2)
   assert.equal(deliveries(ctx.db, 'two').length, 0)
   assert.equal(deliveries(ctx.db, 'one').length, 2)
 })
@@ -98,7 +97,7 @@ test('idempotent concurrent creation, immutable server template, scoped cancella
 test('in-flight send cannot be claimed twice and opened event survives its completion', async t => {
   const { ctx, post, enroll } = setup(t)
   const token = await enroll('alpha')
-  const { id } = await post('alpha', 'reminders', { requestId: '1' }, token)
+  const { id } = await post('alpha', 'reminders', { ...reminder, requestId: '1' }, token)
   const wait = Promise.withResolvers()
   let receipt
   ctx.provider.send = (_app, _account, _id, _content, _route, params) => {
@@ -116,7 +115,7 @@ test('in-flight send cannot be claimed twice and opened event survives its compl
 test('worker reclaims expired leases, uses a stable message ID and honors permanent failures', async t => {
   const { ctx, post, enroll } = setup(t)
   const token = await enroll('alpha')
-  const { id } = await post('alpha', 'reminders', { requestId: 'event' }, token)
+  const { id } = await post('alpha', 'reminders', { ...reminder, requestId: 'event' }, token)
   ctx.db.prepare("UPDATE notify_reminders SET status='sending',attempts=1,lease='old',lease_until=0 WHERE id=?").run(id)
   const attempts = []
   ctx.provider.send = async (_app, _account, id, _content, _route, params) => {
@@ -133,26 +132,24 @@ test('worker reclaims expired leases, uses a stable message ID and honors perman
   assert.equal(deliveries(ctx.db, 'one')[0].status, 'uncertain')
   await post('alpha', 'reminders/' + id + '/opened', attempts[0].params, token)
   assert.equal(deliveries(ctx.db, 'one')[0].attempts, 3)
-  assert.equal(usage(ctx.db, 'one', 100).used, 2)
+  assert.equal(usage(ctx.db, 'one', 100).used, 1)
 })
 
-test('unsubscribe revokes token, cancels pending reminders and pending confirmation', async t => {
-  const { ctx, post, enroll, grant, sent } = setup(t)
+test('unsubscribe revokes the token and cancels pending reminders', async t => {
+  const { ctx, post, enroll } = setup(t)
   const token = await enroll('alpha')
-  await post('alpha', 'reminders', { requestId: 'now' }, token)
-  await grant('alpha')
+  await post('alpha', 'reminders', { ...reminder, requestId: 'now' }, token)
   await post('alpha', 'unsubscribe', {}, token)
-  await assert.rejects(post('alpha', 'confirm', sent.at(-1).params), { status: 403 })
-  await assert.rejects(post('alpha', 'reminders', { requestId: 'again' }, token), { status: 401 })
+  await assert.rejects(post('alpha', 'reminders', { ...reminder, requestId: 'again' }, token), { status: 401 })
   assert.equal(await tick(ctx), 0)
   assert.equal(deliveries(ctx.db, 'one')[0].status, 'cancelled')
 })
 
 test('repeat binding is bounded when proof is valid and when proof fails', async t => {
   const { post, enroll, sent } = setup(t)
-  for (let n = 0; n < 3; n++) await enroll('alpha')
+  for (let n = 0; n < 6; n++) await enroll('alpha')
   await assert.rejects(enroll('alpha'), { status: 429 })
-  assert.equal(sent.length, 3)
+  assert.equal(sent.length, 0)
   const bad = { accountId: 'v', code: 'bad', consent: true }
   for (let n = 0; n < 6; n++) await assert.rejects(post('beta', 'subscriptions', bad), { status: 403 })
   await assert.rejects(post('beta', 'subscriptions', bad), { status: 429 })
@@ -161,7 +158,7 @@ test('repeat binding is bounded when proof is valid and when proof fails', async
 test('unsubscribing during a send prevents requeue even if the account re-enrolls before the response', async t => {
   const { ctx, post, enroll, sent } = setup(t)
   const token = await enroll('alpha')
-  await post('alpha', 'reminders', { requestId: 'old' }, token)
+  await post('alpha', 'reminders', { ...reminder, requestId: 'old' }, token)
   const pending = Promise.withResolvers()
   const normalSend = ctx.provider.send
   ctx.provider.send = () => pending.promise
@@ -173,7 +170,7 @@ test('unsubscribing during a send prevents requeue even if the account re-enroll
   pending.reject(Object.assign(new Error('upstream timeout'), { retryable: true }))
   await sending
   assert.equal(deliveries(ctx.db, 'one')[0].status, 'cancelled')
-  assert.equal(sent.length, 2)
+  assert.equal(sent.length, 0)
 })
 
 test('failed and cancelled deliveries reject valid open codes and a timeout receipt can stop a retry', async t => {
@@ -185,7 +182,7 @@ test('failed and cancelled deliveries reject valid open codes and a timeout rece
     captured.set(id, params)
     throw Object.assign(new Error('simulated'), failure)
   }
-  const schedule = requestId => post('alpha', 'reminders', { requestId }, token)
+  const schedule = requestId => post('alpha', 'reminders', { ...reminder, requestId }, token)
   const opened = id => post('alpha', 'reminders/' + id + '/opened', captured.get(id), token)
   const definite = await schedule('definite')
   await tick(ctx)
@@ -206,45 +203,21 @@ test('failed and cancelled deliveries reject valid open codes and a timeout rece
   assert.equal((await schedule('timeout')).status, 'opened')
 })
 
-test('challenge creation consumes quota once even on rejection; ambiguous response keeps the delivered challenge usable', async t => {
-  const { ctx, post, grant } = setup(t)
-  let params
-  let calls = 0
-  let unknown = false
-  ctx.provider.send = async (_app, _account, _id, _content, _route, sentParams) => {
-    params = sentParams
-    calls++
-    throw Object.assign(new Error('cloud response'), { deliveryUnknown: unknown, retryable: unknown })
-  }
-  await assert.rejects(grant('alpha'), { status: 502 })
-  await assert.rejects(post('alpha', 'confirm', params), { status: 403 })
-  assert.equal(usage(ctx.db, 'one', 100).used, 1)
-  unknown = true
-  const pending = await grant('alpha')
-  assert.equal(pending.challengeId, params.challengeId)
-  assert.deepEqual(await grant('alpha'), pending)
-  assert.equal(calls, 2)
-  assert.equal(usage(ctx.db, 'one', 100).used, 2)
-  await assert.rejects(post('beta', 'confirm', params), { status: 403 })
-  assert.ok((await post('alpha', 'confirm', params)).subscriptionToken)
-})
-
-test('upstream verification is scoped to the registered app credentials and a rejected app cannot start a challenge', async t => {
+test('upstream verification is scoped to the registered app credentials and a rejected app cannot issue a subscription', async t => {
   const { ctx, post, sent } = setup(t)
   ctx.provider.verify = async (app, account, code) => app.sk_cipher === 'a' && account === 'u' && code === 'proof-a'
   const input = { accountId: 'u', code: 'proof-a', consent: true }
   await assert.rejects(post('beta', 'subscriptions', input), { status: 403 })
+  const { subscriptionToken } = await post('alpha', 'subscriptions', input)
+  await assert.rejects(post('beta', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
   assert.equal(sent.length, 0)
   assert.equal(usage(ctx.db, 'one', 100).used, 0)
-  await post('alpha', 'subscriptions', input)
-  assert.equal(sent[0].app, 'alpha')
-  await assert.rejects(post('beta', 'confirm', sent[0].params), { status: 403 })
 })
 
 test('lost final lease is uncertain after recovery and can only be resolved by its original receipt', async t => {
   const { ctx, post, enroll } = setup(t)
   const token = await enroll('alpha')
-  const { id } = await post('alpha', 'reminders', { requestId: 'final' }, token)
+  const { id } = await post('alpha', 'reminders', { ...reminder, requestId: 'final' }, token)
   // Model three previously rejected attempts before the fourth one is claimed.
   ctx.db.prepare('UPDATE notify_reminders SET attempts=3 WHERE id=?').run(id)
   const wait = Promise.withResolvers()
@@ -262,4 +235,91 @@ test('lost final lease is uncertain after recovery and can only be resolved by i
   wait.resolve()
   assert.equal(await attempt, 1)
   assert.equal(deliveries(ctx.db, 'one')[0].status, 'opened')
+})
+
+test('per-message content, route, ordering-independent parameters and time are enforced with one idempotency key', async t => {
+  const { ctx, post, enroll, sent } = setup(t)
+  const token = await enroll('alpha')
+  const data = { ...reminder, requestId: 'payload', sendAt: '2020-01-01T00:00:00Z',
+    parameters: { itemId: 'it-3', detail: [{ visible: true, values: [2, 1] }], extra: null } }
+  const create = changes => post('alpha', 'reminders', { ...data, ...changes }, token)
+  const first = await create({})
+  const same = await create({ sendAt: '2020-01-01T08:00:00+08:00',
+    parameters: { extra: null, detail: [{ values: [2, 1], visible: true }], itemId: 'it-3' } })
+  assert.equal(same.id, first.id)
+  for (const change of [{ parameters: {} }, { content: 'Another message' }, { route: 'pages/other' }, { sendAt: undefined }]) {
+    await assert.rejects(create(change), { code: 'idempotency_conflict' })
+  }
+  assert.equal(await tick(ctx), 1)
+  const message = sent.at(-1)
+  assert.equal(message.content, data.content)
+  assert.equal(message.route, data.route)
+  assert.deepEqual(message.params, { ...data.parameters, reminderId: first.id, openCode: message.params.openCode })
+  assert.equal(usage(ctx.db, 'one', 100).used, 1)
+})
+
+test('invalid payloads reserve no quota and cannot replace provider navigation metadata', async t => {
+  const { ctx, post, enroll } = setup(t)
+  const token = await enroll('alpha')
+  const request = { ...reminder, requestId: 'validation' }
+  const send = change => post('alpha', 'reminders', { ...request, ...change }, token)
+  for (const content of [undefined, '', '   ', false, 'a'.repeat(257)]) {
+    await assert.rejects(send({ content }), { code: 'invalid_content' })
+  }
+  for (const route of [false, 'https://other.test/', '../pages/home', 'pages/%2e%2e/a', 'pages/home#alert']) {
+    await assert.rejects(send({ route }), { code: 'invalid_route' })
+  }
+  const invalid = [null, [], 'business', { long: '测'.repeat(700) }, { illegal: Infinity }]
+  for (const key of ['openCode', 'reminderId', '__proto__', 'prototype', 'constructor']) {
+    invalid.push({ [key]: 'custom' })
+  }
+  for (const parameters of invalid) await assert.rejects(send({ parameters }), { code: 'invalid_parameters' })
+  assert.equal(usage(ctx.db, 'one', 100).used, 0)
+  assert.equal((await send({ parameters: { challengeId: 'business-id', confirmationCode: 'business-code' } })).status, 'queued')
+})
+
+test('migration keeps legacy queued message and subscription token usable and ignores a retired challenge table', async t => {
+  const { ctx, post, enroll, sent } = setup(t)
+  const token = await enroll('alpha')
+  const old = await post('alpha', 'reminders', { ...reminder, requestId: 'legacy' }, token)
+  assert.equal(ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE name='notify_challenges'").get(), undefined)
+  ctx.db.exec('CREATE TABLE notify_challenges(id TEXT PRIMARY KEY)')
+  ctx.db.exec('ALTER TABLE notify_reminders DROP COLUMN parameters')
+  initNotify(ctx.db)
+  initNotify(ctx.db)
+  assert.equal(await tick(ctx), 1)
+  const message = sent.at(-1)
+  assert.deepEqual(message, { app: 'alpha', account: 'u', id: old.id, ...reminder,
+    params: { reminderId: old.id, openCode: message.params.openCode } })
+  assert.equal((await post('alpha', 'reminders/' + old.id + '/opened', message.params, token)).status, 'opened')
+})
+
+test('text-only reminder is delivered after restart without navigation or an opened receipt', async t => {
+  const { ctx, post, enroll, sent } = setup(t)
+  const token = await enroll('alpha')
+  const data = { requestId: 'break', content: '该休息一下了', sendAt: '2026-01-01T01:00:00Z' }
+  const schedule = change => post('alpha', 'reminders', { ...data, ...change }, token)
+  await assert.rejects(schedule({ parameters: { taskId: 1 } }), { status: 400, code: 'parameters_require_route' })
+  const first = await schedule({})
+  for (const route of ['', null, undefined]) {
+    assert.equal((await schedule({ route, parameters: {} })).id, first.id)
+  }
+  await assert.rejects(schedule({ route: 'pages/task' }), { status: 409, code: 'idempotency_conflict' })
+  await schedule({ requestId: 'with-page', route: 'pages/task', sendAt: '2099-01-01T00:00:00Z' })
+  await assert.rejects(schedule({ requestId: 'with-page', sendAt: '2099-01-01T00:00:00Z' }), { status: 409, code: 'idempotency_conflict' })
+  const dir = mkdtempSync(join(tmpdir(), 'notify-text-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'restored.sqlite')
+  ctx.db.prepare('VACUUM INTO ?').run(path)
+  const restored = new DatabaseSync(path)
+  t.after(() => restored.close())
+  ctx.db = restored
+  initNotify(restored)
+  assert.equal(await tick(ctx), 1)
+  assert.deepEqual(sent.at(-1), { app: 'alpha', account: 'u', id: first.id, content: data.content, route: '', params: {} })
+  for (const payload of [{}, { openCode: first.id }]) {
+    await assert.rejects(post('alpha', 'reminders/' + first.id + '/opened', payload, token), { status: 409, code: 'open_not_supported' })
+  }
+  assert.equal((await schedule({})).status, 'sent')
+  assert.equal(usage(restored, 'one', 100).used, 2)
 })

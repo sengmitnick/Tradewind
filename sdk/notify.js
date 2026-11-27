@@ -36,20 +36,14 @@ export function createNotifyClient({ origin, appId, storage, getProfile, fetchIm
       const { accountId, code, notification } = await profile()
       if (notification || !code) throw new Error(notification || 'rokid_authorization_required')
       const result = await post('subscriptions', { accountId, code, consent: true })
-      storage.setItem(key(accountId, 'challenge'), result.challengeId)
-      return result
-    },
-    async confirm({ challengeId, confirmationCode }) {
-      const { accountId } = await profile()
-      const challengeKey = key(accountId, 'challenge')
-      if (!challengeId || storage.getItem(challengeKey) !== challengeId) throw new Error('no_pending_consent')
-      const result = await post('confirm', { challengeId, confirmationCode })
+      if (typeof result.subscriptionToken !== 'string' || !result.subscriptionToken) {
+        throw new Error('subscription_token_missing')
+      }
       storage.setItem(key(accountId, 'token'), result.subscriptionToken)
-      storage.removeItem(challengeKey)
       return { subscribed: true }
     },
-    async remind({ requestId, sendAt }) {
-      return (await authorized('reminders', { requestId, sendAt })).result
+    async remind({ requestId, content, route, parameters, sendAt }) {
+      return (await authorized('reminders', { requestId, content, route, parameters, sendAt })).result
     },
     async cancel(id) {
       return (await authorized('reminders/' + encodeURIComponent(id) + '/cancel')).result

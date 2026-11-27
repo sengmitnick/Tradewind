@@ -26,9 +26,11 @@
           <select class="button" id="app"></select>
         </label>
         <p id="consent-state" class="note"></p>
-        <div class="actions">
-          <span id="subscribe-action"><button class="button primary" type="button" id="subscribe">同意订阅并接收确认通知</button></span>
-          <span id="unsubscribe-action" hidden><button class="button" type="button" id="unsubscribe">退订通知</button></span>
+        <div class="actions" id="subscribe-action">
+          <button class="button primary" type="button" id="subscribe">同意订阅通知</button>
+        </div>
+        <div class="actions" id="unsubscribe-action" hidden>
+          <button class="button" type="button" id="unsubscribe">退订通知</button>
         </div>
       </section>
       <section class="section panel" aria-labelledby="inbox-title">
@@ -40,13 +42,21 @@
       </section>
       <section id="composer" class="section panel" aria-labelledby="compose-title" hidden>
         <h2 id="compose-title">创建提醒</h2>
-        <p class="empty" id="template"></p>
-        <form id="schedule-form" class="form">
+        <form id="reminder-form" class="form">
+          <label class="field">这条提醒的通知文案
+            <textarea id="content" required maxlength="256">继续上次的练习</textarea>
+          </label>
+          <label class="field">点击提醒后打开的页面（可选）
+            <input id="reminder-route" placeholder="留空发送纯文本，例如 pages/lesson/index 可跳转" maxlength="180">
+          </label>
+          <label class="field">页面参数（设置跳转页面时可选，JSON 对象）
+            <textarea id="parameters" placeholder='{"lessonId":"42"}'></textarea>
+          </label>
           <label class="field" for="when">定时发送时间（本地时间）
-            <input type="datetime-local" id="when" required>
+            <input type="datetime-local" id="when">
           </label>
           <div class="actions">
-            <button id="now" class="button primary" type="button">立即提醒</button>
+            <button id="now" class="button primary" type="submit">立即提醒</button>
             <button id="schedule" class="button" type="submit">创建定时提醒</button>
           </div>
         </form>

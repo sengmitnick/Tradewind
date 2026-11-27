@@ -3,16 +3,18 @@ import { createNotifyClient } from '/sdk/notify.js'
 const byId = (id) => document.getElementById(id)
 const statuses = { queued: '等待发送', sending: '正在发送', sent: '模拟服务已受理', opened: '已打开', cancelled: '已取消', failed: '发送失败', uncertain: '投递结果未知' }
 const errors = {
-  subscription_required: '请先订阅并打开确认通知。',
-  no_pending_consent: '当前标签页没有对应的订阅请求，请重新订阅。',
+  subscription_required: '请先订阅通知。',
   invalid_subscription: '当前订阅已失效，请重新订阅。',
-  invalid_challenge: '确认通知已失效，请重新订阅。',
   notification_unavailable: '模拟通知发送失败，请再试一次。',
   monthly_quota_exceeded: '本月通知额度已用完。',
   rate_limited: '操作过于频繁，请稍后再试。',
   demo_session_required: '演示会话已结束，请返回控制台登录。',
   cannot_cancel: '这条提醒已经开始发送，无法取消。',
   invalid_open_code: '打开凭证已失效，请重新试送。',
+  invalid_input: '请检查必填字段、页面路径和参数。',
+  invalid_route: '请填写以 pages/ 开头的应用内页面路径。',
+  invalid_content: '通知文案应包含 1 至 256 个字符。',
+  invalid_parameters: '页面参数须为最多 2 KiB 的 JSON 对象，请使用业务字段。',
 }
 let app
 let client
@@ -39,14 +41,11 @@ function mock(appId, resource) {
 }
 
 function renderControls() {
-  const { subscribed, pending } = state()
-  byId('consent-state').textContent = subscribed ? '这个模拟账号已订阅。'
-    : pending ? '请在下方模拟收件箱打开确认通知，完成订阅。' : '订阅后，可为当前模拟账号创建提醒。'
+  const { subscribed } = state()
+  byId('consent-state').textContent = subscribed ? '这个模拟账号已订阅，可创建提醒。' : '订阅后，可为当前模拟账号创建提醒。'
   byId('subscribe-action').hidden = Boolean(subscribed)
-  byId('subscribe').textContent = pending ? '重新获取确认通知' : '同意订阅并接收确认通知'
   byId('unsubscribe-action').hidden = !subscribed
   byId('composer').hidden = !subscribed
-  byId('template').textContent = '通知文案 · ' + app.content
 }
 
 function element(tag, text, className) {
@@ -88,26 +87,24 @@ function renderRecords(records) {
 function renderInbox(inbox, records) {
   const list = byId('messages')
   list.replaceChildren()
-  const { pending, subscribed } = state()
+  const { subscribed } = state()
   for (const message of inbox) {
-    const { challengeId, confirmationCode, reminderId, openCode } = message.params || {}
-    if (challengeId && pending === challengeId) {
-      list.append(row(message.content, '订阅确认 · ' + app.name, '打开并确认订阅', async () => {
-        await client.confirm({ challengeId, confirmationCode })
-        saveState({ subscribed: true })
-        say('已在模拟眼镜中确认订阅。')
-      }))
+    const { reminderId, openCode } = message.params || {}
+    if (!message.route) {
+      list.append(row(message.content, '纯文本提醒'))
     } else if (reminderId) {
       const opened = records.some((record) => record.id === reminderId && record.status === 'opened')
       const open = subscribed && !opened ? async () => {
         await client.opened(reminderId, openCode)
         say('已模拟打开 ' + message.route + '，并记录回执。')
       } : null
-      list.append(row(message.content, '应用页面 · ' + message.route + (opened ? ' · 已打开' : ''),
-        '模拟打开', open))
+      const { reminderId: _id, openCode: _code, ...parameters } = message.params
+      const target = '应用页面 · ' + message.route + (opened ? ' · 已打开' : '')
+      const detail = Object.keys(parameters).length ? target + ' · ' + JSON.stringify(parameters) : target
+      list.append(row(message.content, detail, '模拟打开', open))
     }
   }
-  if (!list.childElementCount) list.append(element('p', '暂无待确认通知或提醒。', 'empty'))
+  if (!list.childElementCount) list.append(element('p', '暂无业务提醒。', 'empty'))
 }
 
 async function refresh() {
@@ -138,7 +135,7 @@ async function act(operation) {
     await operation()
     await refresh()
   } catch (error) {
-    if (['invalid_challenge', 'invalid_subscription', 'subscription_required', 'no_pending_consent'].includes(error.message)) {
+    if (['invalid_subscription', 'subscription_required'].includes(error.message)) {
       saveState({})
       renderControls()
       try { await refresh() } catch { /* Show the original action error. */ }
@@ -164,10 +161,14 @@ function choose(all) {
   return act(async () => {})
 }
 
+function validRoute(value) {
+  return /^pages\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(value) && value.length <= 180
+}
+
 byId('subscribe').addEventListener('click', () => act(async () => {
-  const { challengeId } = await client.subscribe()
-  saveState({ pending: challengeId })
-  say('确认通知已进入模拟收件箱。')
+  await client.subscribe()
+  saveState({ subscribed: true })
+  say('订阅成功，可创建第一条业务提醒。')
 }))
 byId('unsubscribe').addEventListener('click', () => act(async () => {
   await client.unsubscribe()
@@ -175,20 +176,35 @@ byId('unsubscribe').addEventListener('click', () => act(async () => {
   say('已退订，尚未发送的提醒将取消。')
 }))
 byId('refresh').addEventListener('click', () => act(async () => { say('已刷新模拟收件箱。') }))
-byId('now').addEventListener('click', () => act(async () => {
-  await client.remind({ requestId: crypto.randomUUID() })
-  say('已创建即时提醒，发送后会出现在收件箱。')
-}))
-byId('schedule-form').addEventListener('submit', (event) => {
+byId('reminder-form').addEventListener('submit', event => {
   event.preventDefault()
-  const time = new Date(byId('when').value)
-  if (!Number.isFinite(time.getTime()) || time.getTime() <= Date.now()) {
-    say('请选择将来的发送时间。')
-    return
+  const route = byId('reminder-route').value.trim()
+  const content = byId('content').value.trim()
+  if (route && !validRoute(route)) return say(errors.invalid_route)
+  if (!content || content.length > 256) return say(errors.invalid_content)
+  const reminder = { requestId: crypto.randomUUID(), content }
+  if (route) reminder.route = route
+  const raw = byId('parameters').value.trim()
+  if (raw) {
+    try {
+      const parameters = JSON.parse(raw)
+      if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return say(errors.invalid_parameters)
+      if (Object.keys(parameters).length) {
+        if (!route) return say('请填写接收页面参数的跳转页面。')
+        reminder.parameters = parameters
+      }
+    } catch {
+      return say('页面参数的 JSON 格式有误。')
+    }
+  }
+  if (event.submitter?.id === 'schedule') {
+    const time = new Date(byId('when').value)
+    if (!Number.isFinite(time.getTime()) || time.getTime() <= Date.now()) return say('请选择将来的发送时间。')
+    reminder.sendAt = time.toISOString()
   }
   return act(async () => {
-    await client.remind({ requestId: crypto.randomUUID(), sendAt: time.toISOString() })
-    say('已安排定时提醒。')
+    await client.remind(reminder)
+    say(reminder.sendAt ? '已安排定时提醒。' : '已创建即时提醒，发送后会出现在收件箱。')
   })
 })
 

@@ -35,7 +35,7 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   }
   await consolePost('/auth/demo')
   const { app } = await consolePost('/api/apps', {
-    name: '练习提醒', agentId: 'sample-agent', route: 'pages/lesson/index', content: '今天的练习准备好了',
+    name: '练习提醒', agentId: 'sample-agent',
   })
   assert.notEqual(app.id, app.agentId)
   const sim = '/demo/apps/' + app.id
@@ -45,30 +45,42 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
     getProfile: () => consolePost(sim + '/profile'),
     fetchImpl: (url, init) => fetch(url, { ...init, headers: { ...init.headers, Connection: 'close' } }),
   })
-  const pending = await client.subscribe()
-  const [first] = await consolePost(sim + '/inbox')
-  assert.equal(first.params.challengeId, pending.challengeId)
-  await client.confirm(first.params)
-  const request = { requestId: 'practice-001' }
+  assert.deepEqual(await client.subscribe(), { subscribed: true })
+  assert.deepEqual(await consolePost(sim + '/inbox'), [])
+  const request = { requestId: 'practice-001', content: '继续第 3 课', route: 'pages/lesson/index',
+    parameters: { lessonId: 3 } }
   const scheduled = await client.remind(request)
   assert.equal((await client.remind(request)).id, scheduled.id)
-  const future = await client.remind({ requestId: 'tomorrow', sendAt: new Date(Date.now() + 86400000).toISOString() })
+  const second = { requestId: 'practice-review', content: '复习上周的错题', route: 'pages/review/index',
+    parameters: { day: 'sunday' } }
+  const review = await client.remind(second)
+  const textOnly = await client.remind({ requestId: 'practice-summary', content: '今日练习已完成' })
+  const future = await client.remind({ ...request, requestId: 'tomorrow', sendAt: new Date(Date.now() + 86400000).toISOString() })
   assert.equal((await client.cancel(future.id)).status, 'cancelled')
   const port = service.server.address().port
   await service.stop()
   service = null
   await start(port)
-  assert.equal(await service.tick(), 1)
-  const [delivered] = await consolePost(sim + '/inbox')
+  assert.equal(await service.tick(), 3)
+  const inbox = await consolePost(sim + '/inbox')
+  const plain = inbox.find(m => m.messageId === textOnly.id)
+  assert.equal(plain.content, '今日练习已完成')
+  assert.ok(!plain.route && !plain.params?.openCode)
+  const delivered = inbox.find(m => m.messageId === scheduled.id)
+  const other = inbox.find(m => m.messageId === review.id)
+  assert.equal(other.route, second.route)
+  assert.equal(other.content, second.content)
+  assert.equal(other.params.day, 'sunday')
   assert.equal(delivered.params.reminderId, scheduled.id)
-  assert.equal(delivered.route, app.route)
-  assert.equal(delivered.content, app.content)
+  assert.equal(delivered.route, request.route)
+  assert.equal(delivered.content, request.content)
+  assert.equal(delivered.params.lessonId, 3)
   assert.equal((await client.opened(delivered.params.reminderId, delivered.params.openCode)).status, 'opened')
   const summary = await (await fetch(config.origin + '/api/console', { headers: { Cookie: cookie } })).json()
-  assert.equal(summary.usage.used, 3)
-  assert.deepEqual(summary.deliveries.map(r => r.status).sort(), ['cancelled', 'opened'])
+  assert.equal(summary.usage.used, 4)
+  assert.deepEqual(summary.deliveries.map(r => r.status).sort(), ['cancelled', 'opened', 'sent', 'sent'])
   await client.unsubscribe()
-  await assert.rejects(client.remind({ requestId: 'after-unsubscribe' }), /subscription_required/)
+  await assert.rejects(client.remind({ ...request, requestId: 'after-unsubscribe' }), /subscription_required/)
   const preflight = await fetch(config.origin + '/v1/apps/' + app.id + '/reminders', { method: 'OPTIONS' })
   assert.equal(preflight.status, 204)
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*')
@@ -106,6 +118,8 @@ test('real provider adapter uses each registered agent and verifies Rokid busine
   assert.equal(calls[1].body.message.agent_id, app.agent_id)
   assert.equal(calls[1].headers.Authorization, 'Bearer test-only')
   assert.deepEqual(calls[1].body.message.tool.parameters.properties, { reminderId: 'id' })
+  await provider.send(app, 'account1', 'plain', 'text only', '', {})
+  assert.deepEqual(calls[2].body.message, { agent_id: app.agent_id, content: 'text only' })
   for (const [http, payload, retryable, unknown] of [
     [200, { code: 1, data: { success: false } }, false, false],
     [200, { code: 0 }, false, false], [429, {}, true, false], [503, {}, true, true], [200, {}, true, true],

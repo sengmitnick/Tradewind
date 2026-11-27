@@ -4,8 +4,7 @@ import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { currentUser, handleConsole, initConsole } from './console.mjs'
 
-function fixture(t, extra = {}) {
-  const db = new DatabaseSync(':memory:')
+function fixture(t, extra = {}, db = new DatabaseSync(':memory:')) {
   initConsole(db)
   t.after(() => db.close())
   const config = {
@@ -78,8 +77,7 @@ async function oauth(call, code) {
 }
 
 const example = {
-  name: '课程练习', agentId: 'agent-course', route: 'pages/lesson/index',
-  content: '练习时间到了', sk: 'replace-me-in-production',
+  name: '课程练习', agentId: 'agent-course', sk: 'replace-me-in-production',
 }
 
 test('OAuth state must originate from the same browser, expires and is single-use', async (t) => {
@@ -134,9 +132,11 @@ test('developer sessions isolate apps and credentials and returning login retain
     assert.equal((await a('POST', '/api/apps', { ...example, agentId })).status, 400)
   }
   assert.equal((await a('POST', '/api/apps', { ...example, sk: '' })).status, 400)
+  assert.deepEqual(db.prepare('PRAGMA table_info(apps)').all().map(column => column.name),
+    ['id', 'owner_id', 'name', 'agent_id', 'sk_cipher'])
   const created = await a('POST', '/api/apps', example)
   assert.equal(created.status, 201)
-  assert.deepEqual(Object.keys(created.payload.app).sort(), ['agentId', 'content', 'id', 'name', 'route'])
+  assert.deepEqual(Object.keys(created.payload.app).sort(), ['agentId', 'id', 'name'])
   const id = created.payload.app.id
   const oldCipher = db.prepare('SELECT sk_cipher FROM apps WHERE id=?').get(id).sk_cipher
   assert.notEqual(oldCipher, example.sk)
@@ -154,7 +154,7 @@ test('developer sessions isolate apps and credentials and returning login retain
   assert.equal((await a('POST', '/api/apps/' + id, { agentId: 'other' })).status, 400)
   assert.equal((await a('POST', '/api/apps/' + id, { name: '复习', sk: '' })).status, 200)
   assert.equal(db.prepare('SELECT sk_cipher FROM apps WHERE id=?').get(id).sk_cipher, oldCipher)
-  const update = await a('POST', '/api/apps/' + id, { sk: 'rotated-key', content: '该复习了' })
+  const update = await a('POST', '/api/apps/' + id, { sk: 'rotated-key' })
   assert.equal(update.status, 200)
   assert.equal(update.payload.app.id, id)
   assert.notEqual(db.prepare('SELECT sk_cipher FROM apps WHERE id=?').get(id).sk_cipher, oldCipher)
@@ -182,4 +182,61 @@ test('demo login requires explicit local deployment and stores only simulated cr
   const b = local.browser()
   await b('POST', '/auth/demo')
   assert.equal((await b('GET', '/api/console')).payload.apps.length, 0)
+})
+
+test('existing v0.1 database keeps its credentials, application snapshots, sessions and queued messages', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE users (id TEXT PRIMARY KEY,subject TEXT NOT NULL UNIQUE,name TEXT NOT NULL);
+    CREATE TABLE sessions (digest TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL);
+    CREATE TABLE apps (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id),
+      name TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      sk_cipher TEXT NOT NULL,
+      route TEXT NOT NULL,
+      content TEXT NOT NULL,
+      UNIQUE(owner_id, agent_id)
+    );
+    CREATE TABLE notify_reminders (
+      id TEXT PRIMARY KEY, app_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
+      request_id TEXT NOT NULL, requested_at TEXT NOT NULL,
+      content TEXT NOT NULL, route TEXT NOT NULL,
+      created_at INTEGER NOT NULL, send_at INTEGER NOT NULL, next_at INTEGER NOT NULL,
+      status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+      open_code TEXT NOT NULL, unknown_delivery INTEGER NOT NULL DEFAULT 0,
+      lease TEXT, lease_until INTEGER, stop_retry INTEGER NOT NULL DEFAULT 0, UNIQUE(subscription_id,request_id)
+    );
+    INSERT INTO users VALUES ('existing-user','wechat:wx:existing','历史开发者');
+    INSERT INTO apps VALUES ('existing-app','existing-user','旧应用','agent-old','existing-cipher','pages/home','旧设置');
+    INSERT INTO notify_reminders
+      (id,app_id,subscription_id,request_id,requested_at,content,route,created_at,send_at,next_at,status,open_code)
+      VALUES ('old-reminder','existing-app','old-sub','old-request','','已排期的历史提醒','pages/yesterday',1,2,3,'queued','receipt-code');
+  `)
+  const session = 'A'.repeat(43)
+  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(createHash('sha256').update(session).digest('hex'),
+    'existing-user', Math.floor(Date.now() / 1000) + 3600)
+  const jobBefore = db.prepare('SELECT * FROM notify_reminders').get()
+  const call = fixture(t, {}, db).browser()
+  const cookie = { cookie: '__Host-aiui_session=' + session }
+  const dashboard = await call('GET', '/api/console', undefined, cookie)
+  assert.equal(dashboard.payload.user.name, '历史开发者')
+  assert.deepEqual({ ...dashboard.payload.apps[0] }, { id: 'existing-app', name: '旧应用', agentId: 'agent-old' })
+  const saved = await call('POST', '/api/apps/existing-app', {
+    name: '已更新', route: 'pages/replaced', content: '过时字段',
+  }, cookie)
+  assert.deepEqual(saved.payload.app, { id: 'existing-app', name: '已更新', agentId: 'agent-old' })
+  const previous = db.prepare('SELECT * FROM apps WHERE id=?').get('existing-app')
+  assert.equal(previous.sk_cipher, 'existing-cipher')
+  assert.equal(previous.route, 'pages/home')
+  assert.equal(previous.content, '旧设置')
+  const added = await call('POST', '/api/apps', example, cookie)
+  assert.equal(added.status, 201)
+  assert.deepEqual({ ...db.prepare('SELECT route,content FROM apps WHERE id=?').get(added.payload.app.id) },
+    { route: '', content: '' })
+  initConsole(db)
+  assert.deepEqual(db.prepare('SELECT * FROM notify_reminders').get(), jobBefore)
+  assert.equal((await call('GET', '/api/console', undefined, cookie)).payload.apps.length, 2)
 })

@@ -107,7 +107,7 @@ function plan() {
     el('div', 'plan-details',
       el('p', '', el('strong', 'stat', nfmt.format(model.usage.limit)), '条通知 / 月'),
       el('p', '', el('strong', 'stat', String(model.maxApps ?? 3)), '个应用 / 开发者'),
-      el('p', 'note', '所有应用共用额度，按 UTC 自然月重置。每次新建提醒或发送订阅确认通知计 1 条；重复请求和投递重试不重复计量。额度用完后暂停新增，无自动扣费。')))
+      el('p', 'note', '所有应用共用额度，按 UTC 自然月重置。每次新建业务提醒计 1 条。订阅免费，重复请求和投递重试不重复计量。额度用完后暂停新增，无自动扣费。')))
 }
 
 function home() {
@@ -123,7 +123,7 @@ function home() {
   if (model.demo) actions.append(btn('进入本地演示', event => loginAction(event.currentTarget, '/auth/demo'), 'button primary'))
   const intro = el('div', '', el('p', 'eyebrow', 'AIUI Notify / 开发者平台'),
     el('h1', '', '给眼镜应用', el('br'), '接上通知'),
-    el('p', 'lead', '用一个 POST 登记提醒。响铃负责定时投递到 Rokid 眼镜，用户点开通知，就能回到你的应用。'), actions)
+    el('p', 'lead', '用一个 POST 向 Rokid 眼镜发送文字提醒。支持定时投递，也可以指定用户点击后打开的应用页面。'), actions)
   if (!model.demo && model.wechatReady === false) intro.append(el('p', 'note', '平台管理员配置微信开放平台凭据后即可扫码登录。'))
   const preview = el('div', 'visual', el('span', 'hud-label', 'ROKID GLASSES'),
     el('div', 'hud',
@@ -175,7 +175,7 @@ function appList() {
       el('div', 'app-info', el('h3', '', link(app.name, detailUrl(app.id))), el('p', 'mono muted', app.id)),
       link('配置与接入', detailUrl(app.id), 'button small')))
   }
-  if (!model.apps.length) list.append(el('p', 'empty', '还没有应用。准备好智能体 ID、通知文案和点击后的页面路径，即可创建第一个应用。'))
+  if (!model.apps.length) list.append(el('p', 'empty', '还没有应用。用已发布的 Rokid 智能体 ID 创建第一个应用。'))
   return el('section', 'panel', head, list)
 }
 
@@ -194,7 +194,7 @@ function dashboard() {
   const totals = el('div', 'kpis', metric('本月已用通知', nfmt.format(used) + ' / ' + nfmt.format(limit),
     (month || '') + ' · UTC 自然月', progress),
     metric('已接入应用', model.apps.length + ' / ' + (model.maxApps ?? 3), '同一开发者下的应用共享通知额度'))
-  const subtitle = model.demo ? '当前为本地模拟环境，通知会进入模拟收件箱。' : '管理应用凭据、通知模板和眼镜提醒的投递状态。'
+  const subtitle = model.demo ? '当前为本地模拟环境，通知会进入模拟收件箱。' : '管理应用凭据，查看通知用量和眼镜提醒的投递状态。'
   const info = el('div', '', el('p', 'eyebrow', model.user.name), el('h1', '', '开发者控制台'), el('p', 'note', subtitle))
   const heading = el('div', 'section-heading', info)
   if (model.demo && model.apps.length) heading.append(link('本地试送', '/demo', 'button'))
@@ -207,13 +207,12 @@ function crumb(label = '控制台', target = '#') {
 }
 
 function makeField(label, key, value, hint, options = {}) {
-  const input = el(options.multiline ? 'textarea' : 'input')
-  if (!options.multiline) input.type = options.type || 'text'
+  const input = el('input')
+  input.type = options.type || 'text'
   input.name = key
   input.required = !options.optional
   input.value = value
   input.readOnly = Boolean(options.readOnly)
-  if (options.pattern) input.pattern = options.pattern
   if (options.limit) input.maxLength = options.limit
   if (options.placeholder) input.placeholder = options.placeholder
   input.autocomplete = options.type === 'password' ? 'new-password' : 'off'
@@ -228,11 +227,7 @@ function appForm(app) {
   form.append(makeField('应用名称', 'name', app?.name || '', '', { limit: 80, placeholder: '例如：每日练习' }),
     makeField('Rokid 智能体 ID', 'agentId', app?.agentId || '',
       app ? '此应用已绑定该智能体。' : '填写智能体发布时使用的 agentId。创建后固定。',
-      { readOnly: !!app, limit: 128 }),
-    makeField('通知文案', 'content', app?.content || '', '用户在眼镜上看到的提醒内容。',
-      { multiline: true, limit: 256, placeholder: '该继续上次的练习了' }),
-    makeField('点击跳转页面', 'route', app?.route || '', '填写已在 AIUI app.json 注册的页面路径。',
-      { limit: 180, placeholder: 'pages/index/index' }))
+      { readOnly: !!app, limit: 128 }))
   if (!model.demo) {
     form.append(makeField(app ? '轮换 Rokid SK（可选）' : 'Rokid 开发者 SK', 'sk', '',
       app ? '留空沿用当前凭据。新凭据仅在保存后生效。' : '填写智能体所属 Rokid 账号的凭据，由服务端加密保存。',
@@ -302,27 +297,38 @@ function guideContent(app) {
     'Content-Type: application/json',
     'Authorization: Bearer <subscriptionToken>',
     '',
-    '{ "requestId": "practice-reminder-001" }',
+    '{',
+    '  "requestId": "break-reminder-001",',
+    '  "content": "该休息一下了"',
+    '}',
   ].join('\n')
   const download = link('下载接入 SDK', '/sdk/notify.js', 'button')
   download.download = 'notify.js'
   const steps = el('ol', 'instructions')
   for (const text of [
-    '在 AIUI Studio 声明「Rokid 账号信息」权限，并在 app.json 注册通知跳转的页面。在目标页面的 schema.data.properties 中声明 challengeId、confirmationCode、reminderId、openCode 四个可选字符串。用户在 Rokid AI App 完成账号授权。',
-    '将 SDK 放入应用 lib 目录，传入支持 getItem、setItem、removeItem 的持久化存储。用户在应用中主动开启通知后，SDK 将账号 ID 和一次性校验码提交给平台。',
-    '用户从订阅确认通知打开应用，在目标页面再次确认后，调用 notify.confirm(params) 保存仅限当前应用和账号的订阅令牌。',
-    '调用 notify.remind({ requestId }) 创建即时提醒，或传入 ISO 8601 格式的 sendAt 定时。网络重试时复用原 requestId。用户从提醒进入页面时调用 notify.opened(params.reminderId, params.openCode) 上报点击。',
+    '在 AIUI Studio 声明「Rokid 账号信息」权限，用户在 Rokid AI App 完成授权。将 SDK 放入应用 lib 目录。',
+    '用户主动开启通知时调用 notify.subscribe()。SDK 将 accountId、一次性账号校验码 code 和 consent: true 一同 POST 到 subscriptions。校验通过后，SDK 为当前账号保存订阅令牌，可直接创建第一条业务提醒。',
+    '需要跳转时，将提醒的目标页面加入智能体 app.json，并在该页的 schema.data.properties 中声明 reminderId、openCode 两个可选字符串。',
+    '发送纯文本时提交 requestId 和 content 即可。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。重试请复用原请求及 requestId。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
   ]) steps.append(el('li', '', text))
   return el('section', 'panel', el('div', 'section-heading', el('h2', '', '在 AIUI 应用中接入'), download),
     steps, codeBox('notify.js · 初始化与订阅', moduleSource),
-    codeBox('HTTP · 创建即时提醒', requestSnippet),
+    codeBox('SDK · 发送带跳转的提醒', [
+      'await notify.remind({',
+      "  requestId: 'practice-reminder-001',",
+      "  content: '继续上次的练习',",
+      "  route: 'pages/lesson/index',",
+      "  parameters: { lessonId: '42' }",
+      '})',
+    ].join('\n')),
+    codeBox('HTTP · 发送纯文本提醒', requestSnippet),
     el('p', 'note', 'SDK 也支持 notify.cancel(id) 取消排队中的提醒，以及 notify.unsubscribe() 关闭当前账号的订阅。'))
 }
 
 function detail(app) {
   const overview = el('dl', 'details')
-  for (const [label, value] of [['平台 App ID', app.id], ['Rokid 智能体 ID', app.agentId], ['目标页面', app.route], ['通知文案', app.content]]) {
-    overview.append(el('div', '', el('dt', '', label), el('dd', label === '通知文案' ? '' : 'mono', value)))
+  for (const [label, value] of [['平台 App ID', app.id], ['Rokid 智能体 ID', app.agentId]]) {
+    overview.append(el('div', '', el('dt', '', label), el('dd', 'mono', value)))
   }
   const actions = el('div', 'hgroup', link('编辑配置', detailUrl(app.id) + '/edit', 'button'))
   if (model.demo) actions.append(link('本地试送', '/demo?app=' + encodeURIComponent(app.id), 'button primary'))

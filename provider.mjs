@@ -46,11 +46,10 @@ export function rokidProvider(open, fetchImpl = fetch) {
       return data?.checkResult === true
     },
     async send(app, accountId, messageId, content, route, params) {
+      const message = { agent_id: app.agent_id, content }
+      if (route) message.tool = { name: route, parameters: { type: 'object', properties: params } }
       const data = await post('/metis/callback/message', {
-        message_id: messageId, account_id: accountId,
-        message: { agent_id: app.agent_id, content, tool: {
-          name: route, parameters: { type: 'object', properties: params },
-        } },
+        message_id: messageId, account_id: accountId, message,
       }, { Authorization: 'Bearer ' + open(app.sk_cipher) })
       if (typeof data?.success !== 'boolean') throw upstreamError(true, true)
       if (!data.success) throw upstreamError(false)

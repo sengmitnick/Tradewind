@@ -32,11 +32,6 @@ function transaction(db, action) {
 
 export function initNotify(db) {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS notify_challenges (
-      id TEXT PRIMARY KEY, app_id TEXT NOT NULL, account_id TEXT NOT NULL,
-      code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
-      UNIQUE(app_id,account_id)
-    );
     CREATE TABLE IF NOT EXISTS notify_subscriptions (
       id TEXT PRIMARY KEY, app_id TEXT NOT NULL, account_id TEXT NOT NULL,
       token_hash TEXT UNIQUE, UNIQUE(app_id,account_id)
@@ -44,7 +39,7 @@ export function initNotify(db) {
     CREATE TABLE IF NOT EXISTS notify_reminders (
       id TEXT PRIMARY KEY, app_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
       request_id TEXT NOT NULL, requested_at TEXT NOT NULL,
-      content TEXT NOT NULL, route TEXT NOT NULL,
+      content TEXT NOT NULL, route TEXT NOT NULL, parameters TEXT NOT NULL DEFAULT '{}',
       created_at INTEGER NOT NULL, send_at INTEGER NOT NULL, next_at INTEGER NOT NULL,
       status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
       open_code TEXT NOT NULL, unknown_delivery INTEGER NOT NULL DEFAULT 0,
@@ -61,10 +56,10 @@ export function initNotify(db) {
       key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, hits INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS notify_limits_expiry ON notify_limits(expires_at);
-    CREATE INDEX IF NOT EXISTS notify_challenge_expiry ON notify_challenges(expires_at)
   `)
   transaction(db, () => {
     const columns = db.prepare('PRAGMA table_info(notify_reminders)').all().map(c => c.name)
+    if (!columns.includes('parameters')) db.exec("ALTER TABLE notify_reminders ADD COLUMN parameters TEXT NOT NULL DEFAULT '{}'")
     if (!columns.includes('open_code')) {
       db.exec('ALTER TABLE notify_reminders ADD COLUMN open_code TEXT')
       db.exec('UPDATE notify_reminders SET open_code=lower(hex(randomblob(32)))')
@@ -120,6 +115,41 @@ function validated(value, max = 256) {
   return value
 }
 
+function pageRoute(value) {
+  if (typeof value !== 'string' || value.length > 180 || !/^pages\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(value)) {
+    fail(400, 'invalid_route')
+  }
+  return value
+}
+
+const reservedKeys = new Set(['reminderId', 'openCode', '__proto__', 'constructor', 'prototype'])
+
+function canonicalParameters(input = {}) {
+  if (!input || Array.isArray(input) || typeof input !== 'object') fail(400, 'invalid_parameters')
+  function normalize(value, depth) {
+    if (depth > 8) fail(400, 'invalid_parameters')
+    if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return value
+    if (Array.isArray(value)) return value.map(item => normalize(item, depth + 1))
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) fail(400, 'invalid_parameters')
+    const result = Object.create(null)
+    for (const key of Object.keys(value).sort()) {
+      if (reservedKeys.has(key)) fail(400, 'invalid_parameters')
+      result[key] = normalize(value[key], depth + 1)
+    }
+    return result
+  }
+  const json = JSON.stringify(normalize(input, 0))
+  if (Buffer.byteLength(json) > 2048) fail(400, 'invalid_parameters')
+  return json
+}
+
+function messageContent(value) {
+  if (typeof value !== 'string' || !value.trim() || [...value].length > 256 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) {
+    fail(400, 'invalid_content')
+  }
+  return value
+}
+
 async function readObject(ctx) {
   const value = await ctx.body()
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'invalid_input')
@@ -127,7 +157,7 @@ async function readObject(ctx) {
 }
 
 async function subscribe(ctx, app) {
-  const { db, req, config, provider } = ctx
+  const { db, req, provider } = ctx
   const data = await readObject(ctx)
   const account = validated(data.accountId)
   const proof = validated(data.code, 4096)
@@ -146,55 +176,11 @@ async function subscribe(ctx, app) {
   }
   if (verified !== true) fail(403, 'verification_failed')
 
-  const confirmationCode = secret()
-  const now = Date.now()
-  let created = false
-  const challengeId = transaction(db, () => {
-    const active = db.prepare('SELECT id FROM notify_challenges WHERE app_id=? AND account_id=? AND expires_at>?')
-      .get(app.id, account, now)
-    if (active) return active.id
-    rateLimit(db, ['bind', app.id, account], 3, hour)
-    consumeQuota(db, app.owner_id, config.monthlyQuota, now)
-    const id = randomUUID()
-    db.prepare(`
-      INSERT INTO notify_challenges(id,app_id,account_id,code_hash,expires_at) VALUES(?,?,?,?,?)
-      ON CONFLICT(app_id,account_id) DO UPDATE SET id=excluded.id,code_hash=excluded.code_hash,expires_at=excluded.expires_at
-    `).run(id, app.id, account, digest(confirmationCode), now + 10 * minute)
-    created = true
-    return id
-  })
-
-  if (created) {
-    try {
-      await provider.send(app, account, challengeId, '请打开应用，确认是否订阅通知。', app.route, { challengeId, confirmationCode })
-    } catch (error) {
-      // Creation consumed quota. If an upstream response was lost, the code may still reach the device.
-      if (error?.deliveryUnknown === false) {
-        db.prepare('DELETE FROM notify_challenges WHERE id=?').run(challengeId)
-        fail(502, 'notification_unavailable')
-      }
-    }
-  }
-  ctx.json(202, { challengeId })
-}
-
-async function confirm(ctx, app) {
-  const data = await readObject(ctx)
-  const id = validated(data.challengeId, 128)
-  const code = validated(data.confirmationCode, 128)
   const token = secret()
-  const { db } = ctx
-  rateLimit(db, ['confirm-ip', app.id, ctx.req.socket?.remoteAddress || 'unknown'], 120, minute)
-  transaction(db, () => {
-    const challenge = db.prepare(`
-      DELETE FROM notify_challenges WHERE id=? AND app_id=? AND code_hash=? AND expires_at>? RETURNING account_id
-    `).get(id, app.id, digest(code), Date.now())
-    if (!challenge) fail(403, 'invalid_challenge')
-    db.prepare(`
-      INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES(?,?,?,?)
-      ON CONFLICT(app_id,account_id) DO UPDATE SET token_hash=excluded.token_hash
-    `).run(randomUUID(), app.id, challenge.account_id, digest(token))
-  })
+  db.prepare(`
+    INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES(?,?,?,?)
+    ON CONFLICT(app_id,account_id) DO UPDATE SET token_hash=excluded.token_hash
+  `).run(randomUUID(), app.id, account, digest(token))
   ctx.json(200, { subscriptionToken: token })
 }
 
@@ -223,6 +209,10 @@ async function createReminder(ctx, app) {
   const data = await readObject(ctx)
   const requestId = validated(data.requestId, 128)
   const requested = scheduleTime(data.sendAt)
+  const route = data.route == null || data.route === '' ? '' : pageRoute(data.route)
+  const content = messageContent(data.content)
+  const parameters = canonicalParameters(data.parameters)
+  if (!route && parameters !== '{}') fail(400, 'parameters_require_route')
   const { db } = ctx
   const now = Date.now()
   let created = false
@@ -231,16 +221,17 @@ async function createReminder(ctx, app) {
     const existing = db.prepare('SELECT * FROM notify_reminders WHERE subscription_id=? AND request_id=?')
       .get(subscription.id, requestId)
     if (existing) {
-      if (existing.requested_at !== requested) fail(409, 'idempotency_conflict')
+      if (existing.requested_at !== requested || existing.route !== route ||
+          existing.content !== content || existing.parameters !== parameters) fail(409, 'idempotency_conflict')
       return existing
     }
     consumeQuota(db, app.owner_id, ctx.config.monthlyQuota, now)
     const id = randomUUID()
     const sendAt = requested ? Date.parse(requested) : now
     db.prepare(`
-      INSERT INTO notify_reminders(id,app_id,subscription_id,request_id,requested_at,content,route,created_at,send_at,next_at,open_code,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued')
-    `).run(id, app.id, subscription.id, requestId, requested, app.content, app.route, now, sendAt, Math.max(now, sendAt), secret())
+      INSERT INTO notify_reminders(id,app_id,subscription_id,request_id,requested_at,content,route,created_at,send_at,next_at,open_code,parameters,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued')
+    `).run(id, app.id, subscription.id, requestId, requested, content, route, now, sendAt, Math.max(now, sendAt), route ? secret() : '', parameters)
     created = true
     return { id, status: 'queued', send_at: sendAt }
   })
@@ -248,7 +239,7 @@ async function createReminder(ctx, app) {
 }
 
 async function changeReminder(ctx, app, id, action) {
-  const code = action === 'opened' ? validated((await readObject(ctx)).openCode, 128) : null
+  const receipt = action === 'opened' ? await readObject(ctx) : null
   const { db } = ctx
   const row = transaction(db, () => {
     const sub = authenticated(ctx, app)
@@ -257,6 +248,8 @@ async function changeReminder(ctx, app, id, action) {
     if (!row) fail(404, 'reminder_not_found')
     const status = action === 'cancel' ? 'cancelled' : 'opened'
     if (action === 'opened') {
+      if (!row.route) fail(409, 'open_not_supported')
+      const code = validated(receipt.openCode, 128)
       if (digest(code) !== digest(row.open_code)) fail(403, 'invalid_open_code')
       const openable = ['sent', 'sending', 'opened', 'uncertain'].includes(row.status)
         || (row.status === 'queued' && row.unknown_delivery === 1)
@@ -278,20 +271,18 @@ function unsubscribe(ctx, app) {
     db.prepare("UPDATE notify_reminders SET status='cancelled' WHERE subscription_id=? AND status='queued'").run(sub.id)
     // Keep an in-flight attempt observable; revocation also stops it retrying after a later re-enrollment.
     db.prepare("UPDATE notify_reminders SET stop_retry=1 WHERE subscription_id=? AND status='sending'").run(sub.id)
-    db.prepare('DELETE FROM notify_challenges WHERE app_id=? AND account_id=?').run(app.id, sub.account_id)
   })
   ctx.json(200, { unsubscribed: true })
 }
 
 export async function handleNotify(ctx) {
-  const match = /^\/v1\/apps\/([^/]+)\/(subscriptions|confirm|unsubscribe|reminders(?:\/([^/]+)\/(cancel|opened))?)$/.exec(ctx.url.pathname)
+  const match = /^\/v1\/apps\/([^/]+)\/(subscriptions|unsubscribe|reminders(?:\/([^/]+)\/(cancel|opened))?)$/.exec(ctx.url.pathname)
   if (!match) return false
   if (ctx.req.method !== 'POST') fail(405, 'method_not_allowed')
   const app = ctx.db.prepare('SELECT * FROM apps WHERE id=?').get(match[1])
   if (!app) fail(404, 'app_not_found')
   switch (match[2]) {
     case 'subscriptions': await subscribe(ctx, app); break
-    case 'confirm': await confirm(ctx, app); break
     case 'unsubscribe': unsubscribe(ctx, app); break
     case 'reminders': await createReminder(ctx, app); break
     default: await changeReminder(ctx, app, match[3], match[4])
@@ -334,7 +325,6 @@ function claim(db) {
 export async function tick(ctx) {
   const { db, provider } = ctx
   db.prepare('DELETE FROM notify_limits WHERE expires_at<=?').run(Date.now())
-  db.prepare('DELETE FROM notify_challenges WHERE expires_at<=?').run(Date.now())
   let count = 0
   while (count < 20) {
     const job = claim(db)
@@ -342,7 +332,8 @@ export async function tick(ctx) {
     const { row, lease, app } = job
     count++
     try {
-      await provider.send(app, row.account_id, row.id, row.content, row.route, { reminderId: row.id, openCode: row.open_code })
+      const params = row.route ? { ...JSON.parse(row.parameters), reminderId: row.id, openCode: row.open_code } : {}
+      await provider.send(app, row.account_id, row.id, row.content, row.route, params)
     } catch (error) {
       const retry = error?.retryable !== false && row.attempts + 1 < maxAttempts
       const unknown = row.unknown_delivery === 1 || error?.deliveryUnknown !== false

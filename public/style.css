@@ -1,5 +1,6 @@
 :root{color-scheme:light;--ink:#162d27;--muted:#516961;--border:#cbd9d2;--paper:#f5f8f5;--surface:#fff;--pine:#164d3e;--moss:#c8edaa;--mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Consolas,monospace;font-family:Inter,"PingFang SC","Microsoft YaHei",sans-serif;font-size:16px;line-height:1.55;color:var(--ink);background:var(--paper)}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0}
 a{color:inherit}
 button,input,textarea{font:inherit}

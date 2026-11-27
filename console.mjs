@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 
 const stateLifetime = 600
 const sessionLifetime = 7 * 24 * 3600
-const appColumns = 'id, name, agent_id AS agentId, route, content'
+const appColumns = 'id, name, agent_id AS agentId'
 
 export function initConsole(db) {
   db.exec(`
@@ -29,8 +29,6 @@ export function initConsole(db) {
       name TEXT NOT NULL,
       agent_id TEXT NOT NULL,
       sk_cipher TEXT NOT NULL,
-      route TEXT NOT NULL,
-      content TEXT NOT NULL,
       UNIQUE(owner_id, agent_id)
     );
     CREATE INDEX IF NOT EXISTS apps_owner ON apps(owner_id);
@@ -192,17 +190,13 @@ function getConsole(ctx, user) {
 
 function updateApp(ctx, user, id, input) {
   const { db } = ctx
-  const existing = id && db.prepare('SELECT * FROM apps WHERE id=? AND owner_id=?').get(id, user.id)
+  const existing = id && db.prepare('SELECT name,agent_id FROM apps WHERE id=? AND owner_id=?').get(id, user.id)
   if (id && !existing) return [404, { error: '应用不存在' }]
   const name = field(input.name ?? existing?.name)
-  const route = field(input.route ?? existing?.route)
-  const content = field(input.content ?? existing?.content)
   const agentId = field(input.agentId ?? existing?.agent_id)
   const sk = field(input.sk)
-  if (!name || name.length > 80 || !content || content.length > 256 ||
-      (!agentId || agentId.length > 128 || /[\s\x00-\x1f\x7f]/u.test(agentId)) ||
-      route.length > 180 || !/^pages\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(route)) {
-    return [400, { error: '请检查应用名称、智能体 ID、页面路径和通知文案' }]
+  if (!name || name.length > 80 || !agentId || agentId.length > 128 || /[\s\x00-\x1f\x7f]/u.test(agentId)) {
+    return [400, { error: '请检查应用名称和智能体 ID' }]
   }
   if (id && agentId !== existing.agent_id) return [400, { error: '已接入应用不能更改智能体 ID' }]
   if ((!sk && !id && !localDemo(ctx)) || sk.length > 4096) {
@@ -216,14 +210,19 @@ function updateApp(ctx, user, id, input) {
       return [409, { error: '该智能体 ID 已接入' }]
     }
     const cipher = ctx.seal(localDemo(ctx) ? 'demo-only' : sk)
-    db.prepare('INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher,route,content) VALUES(?,?,?,?,?,?,?)')
-      .run(appId, user.id, name, agentId, cipher, route, content)
+    // In v0.1 both template columns were NOT NULL without defaults. Supply
+    // placeholders on insert only, leaving existing settings and queued jobs intact.
+    const legacy = db.prepare("SELECT 1 FROM pragma_table_info('apps') WHERE name='route'").get()
+    const insert = legacy
+      ? "INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher,route,content) VALUES(?,?,?,?,?,'','')"
+      : 'INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher) VALUES(?,?,?,?,?)'
+    db.prepare(insert).run(appId, user.id, name, agentId, cipher)
   } else {
     const cipher = sk ? ctx.seal(localDemo(ctx) ? 'demo-only' : sk) : null
-    db.prepare(`UPDATE apps SET name=?,sk_cipher=COALESCE(?, sk_cipher),route=?,content=?
-      WHERE id=? AND owner_id=?`).run(name, cipher, route, content, id, user.id)
+    db.prepare(`UPDATE apps SET name=?,sk_cipher=COALESCE(?, sk_cipher)
+      WHERE id=? AND owner_id=?`).run(name, cipher, id, user.id)
   }
-  return [id ? 200 : 201, { app: { id: appId, name, agentId, route, content } }]
+  return [id ? 200 : 201, { app: { id: appId, name, agentId } }]
 }
 
 async function saveApp(ctx, user, id) {
