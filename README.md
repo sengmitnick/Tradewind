@@ -148,6 +148,30 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 这是单服务器、持久磁盘的版本。Web 与投递 Worker 运行在同一 Node 进程，数据库使用 SQLite WAL。需要可写持久卷和持续运行的进程。
 
+### GitHub Actions 发布到阿里云 ACR
+
+[Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的源码、测试、镜像或生产 Compose 变更时运行，也可从 Actions 页面选择 `main` 手动运行，按需填写额外的版本标签。工作流先运行 Node.js 测试，随后构建并推送 `linux/amd64` 镜像，最后按 digest 拉取刚发布的镜像并检查 `/healthz`。
+
+在 GitHub 仓库的 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `ACR_USERNAME` 和 `ACR_PASSWORD`，账号需要有该镜像仓库的推送权限。目标为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com/sengclaw/tradewind`，每次发布产生 `main` 与 `sha-<短提交号>` 标签。成功运行的 Summary 提供可直接用于生产的 `TRADEWIND_IMAGE=…@sha256:…`。
+
+### 在 Dokploy 使用已发布的镜像
+
+1. 创建 Compose 应用，使用 [compose.production.yml](compose.production.yml) 作为 Raw Compose。若 ACR 为私有仓库，在 Dokploy 的镜像仓库配置中添加上述 ACR 主机和有拉取权限的凭据。
+2. 在该应用的 **Environment** 填写下表中的五项并部署。可从 [.env.example](.env.example) 复制变量名。
+
+   | 变量 | 应填写的值 |
+   | --- | --- |
+   | `TRADEWIND_IMAGE` | Actions Summary 给出的完整镜像引用，或带 `sha-<短提交号>` 标签的完整地址 |
+   | `PUBLIC_ORIGIN` | 对外 HTTPS 域名，例如 `https://notify.example.com`，省略末尾斜杠 |
+   | `WECHAT_APP_ID` | 微信开放平台中用于网页登录的**网站应用** AppID |
+   | `WECHAT_APP_SECRET` | 同一微信网站应用的 AppSecret |
+   | `CREDENTIAL_KEY` | 用于加密开发者 Rokid SK 的主密钥。首次部署运行 `openssl rand -base64 32`，保存并独立备份输出值；已有数据时沿用原密钥 |
+
+3. 在 Domains 添加上述域名，选择服务 `notify`、容器端口 `4387`、路径 `/`，启用 HTTPS。微信开放平台授权回调域填写该网站域名，程序使用的回调地址是 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
+4. 访问正式域名下的 `/healthz` 检查服务。在同一 Compose 项目下更新镜像，保留 `notify_data` 卷和原主密钥。回退镜像时将 `TRADEWIND_IMAGE` 指回上一健康版本并重新部署。每个智能体自己的 Rokid SK 由开发者在应用控制台登记。
+
+### 在服务器从源码构建
+
 1. 准备正式 HTTPS 域名。在微信开放平台完成网站应用审核并配置授权回调域。回调地址为 `https://你的域名/auth/wechat/callback`。网站应用的微信 AppID 用于平台登录，区别于开发者在信风推送创建的通知应用。
 2. 复制 `.env.example` 为 `.env`，设置 `PUBLIC_ORIGIN`（正式 HTTPS 源，无末尾斜杠）、`WECHAT_APP_ID`、`WECHAT_APP_SECRET` 和 `CREDENTIAL_KEY`。后者为 32 个随机字节的 Base64，示例文件中有生成命令。数据库与主密钥分别备份，更新服务时沿用原密钥。
 3. 使用 Compose 启动。只将宿主机回环端口暴露给本机反向代理。转发域名全部路径到 `127.0.0.1:4387`，保留浏览器 Origin，启用 HTTPS。确认访问日志只记路径，不保存微信回调查询串、请求体或凭据。
