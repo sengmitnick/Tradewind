@@ -85,8 +85,8 @@ async function loginAction(button, path) {
 
 function renderNav(path) {
   const brand = link('', '#', 'brand')
-  brand.setAttribute('aria-label', '奇光来信首页')
-  brand.append(signal('mark'), '奇光来信', el('span', 'brand-type', 'AIUI Notify'))
+  brand.setAttribute('aria-label', '信风推送首页')
+  brand.append(signal('mark'), '信风推送', el('span', 'brand-type', 'AIUI Notify'))
   const nav = el('nav', 'nav')
   nav.setAttribute('aria-label', '导航')
   if (model.user) nav.append(link('控制台', '#'))
@@ -361,7 +361,7 @@ function render() {
     content = dashboard()
   }
   main.replaceChildren(content)
-  document.title = (content.querySelector('h1')?.textContent || '奇光来信') + ' · AIUI Notify'
+  document.title = (content.querySelector('h1')?.textContent || '信风推送') + ' · AIUI Notify'
 }
 
 window.addEventListener('hashchange', () => {
