@@ -1,9 +1,9 @@
 import http from 'node:http'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { DatabaseSync } from 'node:sqlite'
+import { createPool, requireDatabaseUrl, withTransaction } from './database.mjs'
 import { initConsole, handleConsole } from './console.mjs'
 import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
@@ -18,6 +18,7 @@ export function readConfig(env = process.env, demo = false) {
   if (!demo && (!origin || !env.WECHAT_APP_ID || !env.WECHAT_APP_SECRET || !env.CREDENTIAL_KEY)) {
     throw Error('Configure PUBLIC_ORIGIN, WECHAT_APP_ID, WECHAT_APP_SECRET and CREDENTIAL_KEY in .env (or run npm run demo)')
   }
+  const databaseUrl = requireDatabaseUrl(env.DATABASE_URL)
   const base = new URL(origin)
   if (base.origin !== origin || (!demo && base.protocol !== 'https:')) throw Error('PUBLIC_ORIGIN must be an HTTPS origin without a path')
   const key = demo ? randomBytes(32) : Buffer.from(env.CREDENTIAL_KEY, 'base64')
@@ -25,7 +26,7 @@ export function readConfig(env = process.env, demo = false) {
   return {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
-    dbPath: resolve(root, 'data', demo ? 'demo.sqlite' : 'notify.sqlite'),
+    databaseUrl,
     monthlyQuota: 1000, maxApps: 3,
   }
 }
@@ -58,24 +59,37 @@ const files = new Map([
   ['/demo.js', ['public/demo.js', 'text/javascript']],
 ])
 
-export function createService(config, { fetchImpl = fetch, worker = true } = {}) {
-  if (config.dbPath !== ':memory:') mkdirSync(dirname(config.dbPath), { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(config.dbPath)
-  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON')
-  const vault = credentialVault(config.key)
-  // Refuse to start the worker if existing credentials cannot be decrypted.
-  if (!config.demo) {
-    db.exec('CREATE TABLE IF NOT EXISTS vault_check(id INTEGER PRIMARY KEY CHECK(id=1), sample TEXT NOT NULL)')
-    db.prepare('INSERT OR IGNORE INTO vault_check VALUES (1,?)').run(vault.seal('aiui-notify'))
+export async function initializeStore(client, demo, vault) {
+  // Serialize first startup across rolling deployments sharing the same schema.
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('tradewind.init'), hashtext(current_schema()))")
+  await client.query(`CREATE TABLE IF NOT EXISTS vault_check (
+    id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, sample TEXT
+  )`)
+  const mode = demo ? 'demo' : 'live'
+  await client.query('INSERT INTO vault_check (id,mode,sample) VALUES (1,$1,$2) ON CONFLICT (id) DO NOTHING',
+    [mode, demo ? null : vault.seal('aiui-notify')])
+  const { rows: [stored] } = await client.query('SELECT mode,sample FROM vault_check WHERE id=1')
+  if (stored.mode !== mode) throw Error('Use separate PostgreSQL databases for demo and live data')
+  if (!demo) {
     try {
-      if (vault.open(db.prepare('SELECT sample FROM vault_check WHERE id=1').get().sample) !== 'aiui-notify') throw Error()
+      if (vault.open(stored.sample) !== 'aiui-notify') throw Error()
     } catch {
-      db.close()
       throw Error('CREDENTIAL_KEY does not match this database')
     }
   }
-  initConsole(db)
-  initNotify(db)
+  await initConsole(client)
+  await initNotify(client)
+}
+
+export async function createService(config, { fetchImpl = fetch, worker = true } = {}) {
+  const vault = credentialVault(config.key)
+  const db = createPool(config.databaseUrl)
+  try {
+    await withTransaction(db, client => initializeStore(client, config.demo, vault))
+  } catch (error) {
+    await db.end()
+    throw error
+  }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
   const shared = { db, config, provider, fetchImpl, ...vault,
     usage: owner => usage(db, owner, config.monthlyQuota), deliveries: owner => deliveries(db, owner) }
@@ -101,8 +115,12 @@ export function createService(config, { fetchImpl = fetch, worker = true } = {})
         }
       }
       const ctx = { ...shared, req, res, url, json, body: () => readJSON(req) }
-      if (req.method === 'GET' && url.pathname === '/healthz') return json(200, { ok: true })
-      if (await handleConsole(ctx) || await handleNotify(ctx) || handleDemo(ctx)) return
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        try { await db.query('SELECT 1') }
+        catch { return json(503, { ok: false }) }
+        return json(200, { ok: true })
+      }
+      if (await handleConsole(ctx) || await handleNotify(ctx) || await handleDemo(ctx)) return
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
         const asset = readFileSync(resolve(root, file[0]))
@@ -126,14 +144,14 @@ export function createService(config, { fetchImpl = fetch, worker = true } = {})
     clearInterval(timer)
     if (server.listening) await new Promise(resolve => server.close(resolve))
     await pending
-    db.close()
+    await db.end()
   } }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const config = readConfig(process.env, process.argv.includes('--demo'))
-    const service = createService(config)
+    const service = await createService(config)
     service.server.listen(config.port, config.host, () =>
       console.log('AIUI Notify ' + (config.demo ? '(local simulator) ' : '') + config.origin))
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => service.stop().catch(() => { process.exitCode = 1 }))

@@ -4,14 +4,22 @@
 
 ## 启动
 
-使用 Node.js 24 或以上版本。运行时只用 Node 内置模块，SQLite 随 Node 提供，无需安装 npm 依赖。
+使用 Node.js 24+ 和 PostgreSQL。先为本地演示创建数据库，下例假定本机 PostgreSQL 已启动，并允许当前用户创建和连接数据库。
 
 ```sh
-node --test
-node server.mjs --demo
+npm ci
+createdb tradewind_demo
+DATABASE_URL=postgresql://localhost/tradewind_demo npm run demo
 ```
 
-在本机打开 `http://127.0.0.1:4387`，进入本地演示并创建应用，在应用详情选择「本地试送」。可模拟订阅、即时试送、定时、取消和退订。带页面的提醒还能从模拟收件箱打开并记录回执。演示使用独立数据库和模拟身份，所有通知留在本机。退出演示后再次登录会创建一位新的演示开发者。
+在本机打开 `http://127.0.0.1:4387`，进入本地演示并创建应用，在应用详情选择「本地试送」。可模拟订阅、即时试送、定时、取消和退订。带页面的提醒还能从模拟收件箱打开并记录回执。演示使用独立数据库和模拟身份，所有通知留在本机。退出演示后再次登录会创建一位新的演示开发者。演示库与正式库必须分开，服务启动时会检查库的用途。
+
+测试使用单独的连接串。每项数据库测试在测试库内创建和清理临时 schema，测试账号需要建 schema 的权限。
+
+```sh
+createdb tradewind_test
+TEST_DATABASE_URL=postgresql://localhost/tradewind_test npm test
+```
 
 ## 开发者配置
 
@@ -130,11 +138,17 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
   -d '{"requestId":"lesson-42-evening","content":"今晚的第 42 课可以练习了。","route":"pages/lesson/index","parameters":{"lessonId":"42"}}'
 ```
 
-控制台列出最近 100 条提醒。状态包括排队、投递中、云端受理、用户打开、已取消、明确失败和受理待确认。进程重启后从 SQLite 接管任务，同一提醒在临时故障下最多尝试 4 次，沿用原消息 ID。云端受理与用户点击分别记录；设备是否实际展示需要真机观察。
+控制台列出最近 100 条提醒。状态包括排队、投递中、云端受理、用户打开、已取消、明确失败和受理待确认。进程重启后从 PostgreSQL 恢复待投递任务，同一提醒在临时故障下最多尝试 4 次，沿用原消息 ID。云端受理与用户点击分别记录；设备是否实际展示需要真机观察。
 
 ### 从旧版升级
 
-沿用原数据库和 `CREDENTIAL_KEY`，现有应用 ID、已生效的订阅令牌和排队通知继续有效，旧任务按创建时保存的文案和页面投递。旧版仍在等待确认的订阅需在更新后的应用内重新点击「开启提醒」。更新 SDK 后，`notify.remind({ content })` 会自动填写请求键。原先直接 POST 且省略 `requestId` 的客户端需要补上稳定的键，否则返回 HTTP 400。已有键的调用方继续沿用原值。
+首次部署直接配置 PostgreSQL。已有 v0.1/v0.2 正式 SQLite 数据时，停掉旧服务并备份数据库和原 `CREDENTIAL_KEY`。在源码目录执行 `npm ci`，将 `DATABASE_URL` 指向一个空的 PostgreSQL 数据库，设置原 `CREDENTIAL_KEY`，运行以下命令，再用同一组变量启动新服务。
+
+```sh
+node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
+```
+
+导入以只读方式打开源库，账户、加密 SK、已生效的订阅令牌、提醒 ID、投递状态和已用额度写入同一个 PostgreSQL 事务。目标库已有业务数据或密钥不匹配时终止导入。旧版仍在等待确认的用户需要在应用内重新点击「开启提醒」。直接 POST 的客户端须提供稳定的 `requestId`，SDK 会自动填写。
 
 ## 免费运营与后续定价
 
@@ -146,43 +160,36 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 ## 服务器部署
 
-这是单服务器、持久磁盘的版本。Web 与投递 Worker 运行在同一 Node 进程，数据库使用 SQLite WAL。需要可写持久卷和持续运行的进程。
+网站、通知 API 和定时投递运行在同一个常驻 Node 进程。服务使用 `DATABASE_URL` 连接 PostgreSQL。首次启动自动建表，应用账号需要能在目标 schema 内创建表和索引。应用数据和投递队列均由 PostgreSQL 持久化，备份时同时保管数据库备份与对应的 `CREDENTIAL_KEY`。
+
+### 在 Dokploy 创建 Web 应用
+
+1. 创建 **Application**，在 **General** 选择 **Docker** 镜像源，将 GitHub Actions 发布摘要中的完整镜像引用填入 **Docker Image**。私有 ACR 的 Registry URL 为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com`，配置有拉取权限的用户名和密码。
+2. 在 **Environment** 填写以下五项。数据库连接串使用 Web 容器可以访问的主机名，例如 Dokploy PostgreSQL 服务的内部主机名。将用户名和密码中的特殊字符做 URL 编码，并按数据库提供方的要求保留 TLS 连接参数。
+
+   ```dotenv
+   DATABASE_URL=postgresql://tradewind:CHANGE_ME@postgres-host:5432/tradewind
+   PUBLIC_ORIGIN=https://notify.example.com
+   WECHAT_APP_ID=网站应用的AppID
+   WECHAT_APP_SECRET=同一网站应用的AppSecret
+   CREDENTIAL_KEY=首次部署时生成的Base64密钥
+   ```
+
+   运行 `openssl rand -base64 32` 生成主密钥并独立备份。后续更新和恢复沿用原值，开发者在控制台登记的 Rokid SK 由该密钥加密。
+3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。在微信开放平台的网站应用配置中将授权回调域设为该域名，程序使用的回调地址为 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
+4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。更新时在 Docker Image 中换用新版本的镜像引用并重新部署。
 
 ### GitHub Actions 发布到阿里云 ACR
 
-[Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的源码、测试、镜像或生产 Compose 变更时运行，也可从 Actions 页面选择 `main` 手动运行，按需填写额外的版本标签。工作流先运行 Node.js 测试，随后构建并推送 `linux/amd64` 镜像，最后按 digest 拉取刚发布的镜像并检查 `/healthz`。
+[Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的服务代码、依赖、测试或镜像配置变更时运行，也可手动运行并填写版本标签。工作流使用临时 PostgreSQL 运行测试，随后构建并推送 `linux/amd64` 镜像，再按 digest 拉回镜像，从容器检查连接了 PostgreSQL 的 `/healthz`。
 
-在 GitHub 仓库的 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `ACR_USERNAME` 和 `ACR_PASSWORD`，账号需要有该镜像仓库的推送权限。目标为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com/sengclaw/tradewind`，每次发布产生 `main` 与 `sha-<短提交号>` 标签。成功运行的 Summary 提供可直接用于生产的 `TRADEWIND_IMAGE=…@sha256:…`。
+在 GitHub 的 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `ACR_USERNAME` 和 `ACR_PASSWORD`，账号需要对镜像仓库有推送权限。每次发布产生 `main` 与 `sha-<短提交号>` 标签。成功运行的 Summary 提供可填入 Dokploy 的完整镜像引用。
 
-### 在 Dokploy 使用已发布的镜像
+### 其他部署方式
 
-1. 创建 Compose 应用，使用 [compose.production.yml](compose.production.yml) 作为 Raw Compose。若 ACR 为私有仓库，在 Dokploy 的镜像仓库配置中添加上述 ACR 主机和有拉取权限的凭据。
-2. 在该应用的 **Environment** 填写下表中的五项并部署。可从 [.env.example](.env.example) 复制变量名。
-
-   | 变量 | 应填写的值 |
-   | --- | --- |
-   | `TRADEWIND_IMAGE` | Actions Summary 给出的完整镜像引用，或带 `sha-<短提交号>` 标签的完整地址 |
-   | `PUBLIC_ORIGIN` | 对外 HTTPS 域名，例如 `https://notify.example.com`，省略末尾斜杠 |
-   | `WECHAT_APP_ID` | 微信开放平台中用于网页登录的**网站应用** AppID |
-   | `WECHAT_APP_SECRET` | 同一微信网站应用的 AppSecret |
-   | `CREDENTIAL_KEY` | 用于加密开发者 Rokid SK 的主密钥。首次部署运行 `openssl rand -base64 32`，保存并独立备份输出值；已有数据时沿用原密钥 |
-
-3. 在 Domains 添加上述域名，选择服务 `notify`、容器端口 `4387`、路径 `/`，启用 HTTPS。微信开放平台授权回调域填写该网站域名，程序使用的回调地址是 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
-4. 访问正式域名下的 `/healthz` 检查服务。在同一 Compose 项目下更新镜像，保留 `notify_data` 卷和原主密钥。回退镜像时将 `TRADEWIND_IMAGE` 指回上一健康版本并重新部署。每个智能体自己的 Rokid SK 由开发者在应用控制台登记。
-
-### 在服务器从源码构建
-
-1. 准备正式 HTTPS 域名。在微信开放平台完成网站应用审核并配置授权回调域。回调地址为 `https://你的域名/auth/wechat/callback`。网站应用的微信 AppID 用于平台登录，区别于开发者在信风推送创建的通知应用。
-2. 复制 `.env.example` 为 `.env`，设置 `PUBLIC_ORIGIN`（正式 HTTPS 源，无末尾斜杠）、`WECHAT_APP_ID`、`WECHAT_APP_SECRET` 和 `CREDENTIAL_KEY`。后者为 32 个随机字节的 Base64，示例文件中有生成命令。数据库与主密钥分别备份，更新服务时沿用原密钥。
-3. 使用 Compose 启动。只将宿主机回环端口暴露给本机反向代理。转发域名全部路径到 `127.0.0.1:4387`，保留浏览器 Origin，启用 HTTPS。确认访问日志只记路径，不保存微信回调查询串、请求体或凭据。
-4. 查看 `/healthz` 和容器状态。备份 `notify_data` 时可暂停服务后快照整个数据卷，或使用 SQLite 一致性备份。恢复时同时恢复对应的 `CREDENTIAL_KEY`。生产环境不启用模拟登录和模拟收件箱。
-
-```sh
-docker compose up -d --build
-docker compose ps
-```
-
-也可在安装 Node.js 24+ 的服务器直接运行 `node --env-file=.env server.mjs` 并由进程管理器守护。默认仅监听本机，数据在仓库的 `data/notify.sqlite`。本地演示使用 `data/demo.sqlite`。容器中数据位于 `/app/data`。
+- **Raw Compose** 可使用 [compose.production.yml](compose.production.yml)。除上述五项外，再将 `TRADEWIND_IMAGE` 设为已发布镜像的完整引用。
+- **从源码构建** 可复制 [.env.example](.env.example) 为 `.env`，填入连接信息和微信配置，运行 `docker compose up -d --build`。通过反向代理将正式域名转发到 `127.0.0.1:4387`。
+- **直接运行 Node** 可在源码目录执行 `npm ci --omit=dev` 和 `npm start`，用进程管理器守护 Web 和定时投递进程。
 
 ### 正式联调
 

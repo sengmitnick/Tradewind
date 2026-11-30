@@ -29,7 +29,7 @@ export function demoProvider() {
   }
 }
 
-export function handleDemo(ctx) {
+export async function handleDemo(ctx) {
   if (!ctx.config.demo) return false
   const m = /^\/demo\/apps\/([a-zA-Z0-9_-]+)\/(profile|inbox)$/.exec(ctx.url.pathname)
   if (!m) return false
@@ -37,8 +37,9 @@ export function handleDemo(ctx) {
     ctx.json(403, { error: 'demo_origin_required' })
     return true
   }
-  const user = currentUser(ctx)
-  if (!user || !ctx.db.prepare('SELECT 1 FROM apps WHERE id=? AND owner_id=?').get(m[1], user.id)) {
+  const user = await currentUser(ctx)
+  const app = user && await ctx.db.query('SELECT 1 FROM apps WHERE id=$1 AND owner_id=$2', [m[1], user.id])
+  if (!app?.rowCount) {
     ctx.json(403, { error: 'demo_session_required' })
     return true
   }

@@ -5,9 +5,12 @@ on:
     branches: [main]
     paths:
       - '*.mjs'
+      - scripts/**
+      - test-support/**
       - public/**
       - sdk/**
       - package.json
+      - package-lock.json
       - Dockerfile
       - .dockerignore
       - compose.production.yml
@@ -35,6 +38,18 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: tradewind_ci
+          POSTGRES_USER: tradewind_ci
+          POSTGRES_PASSWORD: local-ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U tradewind_ci -d tradewind_ci"
+          --health-interval 3s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -52,8 +67,12 @@ jobs:
         with:
           node-version: '24'
 
+      - run: npm ci --no-audit --no-fund
+
       - name: Run tests
-        run: node --test
+        env:
+          TEST_DATABASE_URL: postgresql://tradewind_ci:local-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/tradewind_ci
+        run: npm test
 
       - name: Log in to Aliyun ACR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -90,12 +109,13 @@ jobs:
       - name: Smoke test the published image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          DATABASE_URL: postgresql://tradewind_ci:local-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/tradewind_ci
         run: |
-          docker run -d --name tradewind-smoke -p 127.0.0.1::4387 \
+          docker run -d --name tradewind-smoke --network host -e LISTEN_HOST=127.0.0.1 -e DATABASE_URL \
             -e PUBLIC_ORIGIN=https://notify.example.invalid \
             -e WECHAT_APP_ID=ci-test -e WECHAT_APP_SECRET=ci-test \
             -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE@$DIGEST"
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
-          address=$(docker port tradewind-smoke 4387/tcp)
-          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 "http://$address/healthz"
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
+          echo "Docker Image: $IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
           echo "TRADEWIND_IMAGE=$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"

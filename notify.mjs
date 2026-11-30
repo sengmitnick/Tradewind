@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { withTransaction } from './database.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -17,33 +18,20 @@ function secret() {
   return randomBytes(32).toString('base64url')
 }
 
-// No awaits inside the transaction, including the quota and lease operations.
-function transaction(db, action) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const result = action()
-    db.exec('COMMIT')
-    return result
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
-}
-
-export function initNotify(db) {
-  db.exec(`
+export async function initNotify(db) {
+  await db.query(`
     CREATE TABLE IF NOT EXISTS notify_subscriptions (
-      id TEXT PRIMARY KEY, app_id TEXT NOT NULL, account_id TEXT NOT NULL,
+      id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES apps(id), account_id TEXT NOT NULL,
       token_hash TEXT UNIQUE, UNIQUE(app_id,account_id)
     );
     CREATE TABLE IF NOT EXISTS notify_reminders (
-      id TEXT PRIMARY KEY, app_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
+      id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES apps(id), subscription_id TEXT NOT NULL REFERENCES notify_subscriptions(id),
       request_id TEXT NOT NULL, requested_at TEXT NOT NULL,
       content TEXT NOT NULL, route TEXT NOT NULL, parameters TEXT NOT NULL DEFAULT '{}',
-      created_at INTEGER NOT NULL, send_at INTEGER NOT NULL, next_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL, send_at BIGINT NOT NULL, next_at BIGINT NOT NULL,
       status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
       open_code TEXT NOT NULL, unknown_delivery INTEGER NOT NULL DEFAULT 0,
-      lease TEXT, lease_until INTEGER, stop_retry INTEGER NOT NULL DEFAULT 0, UNIQUE(subscription_id,request_id)
+      lease TEXT, lease_until BIGINT, stop_retry INTEGER NOT NULL DEFAULT 0, UNIQUE(subscription_id,request_id)
     );
     CREATE INDEX IF NOT EXISTS notify_due ON notify_reminders(status,next_at);
     CREATE INDEX IF NOT EXISTS notify_lease ON notify_reminders(status,lease_until);
@@ -53,59 +41,50 @@ export function initNotify(db) {
       PRIMARY KEY(owner_id,month)
     );
     CREATE TABLE IF NOT EXISTS notify_limits (
-      key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, hits INTEGER NOT NULL
+      key TEXT PRIMARY KEY, expires_at BIGINT NOT NULL, hits INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS notify_limits_expiry ON notify_limits(expires_at);
   `)
-  transaction(db, () => {
-    const columns = db.prepare('PRAGMA table_info(notify_reminders)').all().map(c => c.name)
-    if (!columns.includes('parameters')) db.exec("ALTER TABLE notify_reminders ADD COLUMN parameters TEXT NOT NULL DEFAULT '{}'")
-    if (!columns.includes('open_code')) {
-      db.exec('ALTER TABLE notify_reminders ADD COLUMN open_code TEXT')
-      db.exec('UPDATE notify_reminders SET open_code=lower(hex(randomblob(32)))')
-    }
-    if (!columns.includes('unknown_delivery')) db.exec('ALTER TABLE notify_reminders ADD COLUMN unknown_delivery INTEGER NOT NULL DEFAULT 0')
-    if (!columns.includes('stop_retry')) db.exec('ALTER TABLE notify_reminders ADD COLUMN stop_retry INTEGER NOT NULL DEFAULT 0')
-  })
 }
 
 function monthOf(now) {
   return new Date(now).toISOString().slice(0, 7)
 }
 
-export function usage(db, ownerId, limit) {
+export async function usage(db, ownerId, limit) {
   const month = monthOf(Date.now())
-  const row = db.prepare('SELECT used FROM notify_quota WHERE owner_id=? AND month=?').get(ownerId, month)
-  return { used: row?.used ?? 0, limit, month }
+  const { rows } = await db.query('SELECT used FROM notify_quota WHERE owner_id=$1 AND month=$2', [ownerId, month])
+  return { used: rows[0]?.used ?? 0, limit, month }
 }
 
-export function deliveries(db, ownerId) {
-  return db.prepare(`
-    SELECT r.id,r.app_id AS appId,a.name AS appName,r.status,r.send_at,r.attempts
+export async function deliveries(db, ownerId) {
+  const { rows } = await db.query(`
+    SELECT r.id,r.app_id AS "appId",a.name AS "appName",r.status,r.send_at,r.attempts
     FROM notify_reminders r JOIN apps a ON a.id=r.app_id
-    WHERE a.owner_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 100
-  `).all(ownerId).map(({ send_at, ...row }) => ({ ...row, sendAt: new Date(send_at).toISOString() }))
+    WHERE a.owner_id=$1 ORDER BY r.created_at DESC,r.id DESC LIMIT 100
+  `, [ownerId])
+  return rows.map(({ send_at, ...row }) => ({ ...row, sendAt: new Date(Number(send_at)).toISOString() }))
 }
 
-function consumeQuota(db, ownerId, limit, now) {
+async function consumeQuota(db, ownerId, limit, now) {
   if (!Number.isSafeInteger(limit) || limit < 1) fail(429, 'monthly_quota_exceeded')
-  const result = db.prepare(`
-    INSERT INTO notify_quota(owner_id,month,used) VALUES (?,?,1)
-    ON CONFLICT(owner_id,month) DO UPDATE SET used=used+1 WHERE used<?
-  `).run(ownerId, monthOf(now), limit)
-  if (!result.changes) fail(429, 'monthly_quota_exceeded')
+  const { rowCount } = await db.query(`
+    INSERT INTO notify_quota AS q(owner_id,month,used) VALUES ($1,$2,1)
+    ON CONFLICT(owner_id,month) DO UPDATE SET used=q.used+1 WHERE q.used<$3
+  `, [ownerId, monthOf(now), limit])
+  if (!rowCount) fail(429, 'monthly_quota_exceeded')
 }
 
-function rateLimit(db, keyParts, max, duration) {
+async function rateLimit(db, keyParts, max, duration) {
   const now = Date.now()
-  const row = db.prepare(`
-    INSERT INTO notify_limits(key,expires_at,hits) VALUES (?,?,1)
+  const { rowCount } = await db.query(`
+    INSERT INTO notify_limits AS l(key,expires_at,hits) VALUES ($1,$2,1)
     ON CONFLICT(key) DO UPDATE SET
-      hits=CASE WHEN expires_at<=? THEN 1 ELSE hits+1 END,
-      expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END
-    WHERE expires_at<=? OR hits<?
-  `).run(digest(JSON.stringify(keyParts)), now + duration, now, now, now, max)
-  if (!row.changes) fail(429, 'rate_limited')
+      hits=CASE WHEN l.expires_at<=$3 THEN 1 ELSE l.hits+1 END,
+      expires_at=CASE WHEN l.expires_at<=$3 THEN excluded.expires_at ELSE l.expires_at END
+    WHERE l.expires_at<=$3 OR l.hits<$4
+  `, [digest(JSON.stringify(keyParts)), now + duration, now, max])
+  if (!rowCount) fail(429, 'rate_limited')
 }
 
 function validated(value, max = 256) {
@@ -163,10 +142,10 @@ async function subscribe(ctx, app) {
   const proof = validated(data.code, 4096)
   if (data.consent !== true) fail(400, 'consent_required')
   // Bound both calls to the proof provider and account-specific rate-limit rows.
-  transaction(db, () => {
-    rateLimit(db, ['verify-ip', app.id, req.socket?.remoteAddress || 'unknown'], 60, minute)
-    rateLimit(db, ['verify-app', app.id], 300, minute)
-    rateLimit(db, ['verify-account', app.id, account], 6, hour)
+  await withTransaction(db, async client => {
+    await rateLimit(client, ['verify-ip', app.id, req.socket?.remoteAddress || 'unknown'], 60, minute)
+    await rateLimit(client, ['verify-app', app.id], 300, minute)
+    await rateLimit(client, ['verify-account', app.id, account], 6, hour)
   })
   let verified
   try {
@@ -177,24 +156,27 @@ async function subscribe(ctx, app) {
   if (verified !== true) fail(403, 'verification_failed')
 
   const token = secret()
-  db.prepare(`
-    INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES(?,?,?,?)
+  await db.query(`
+    INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES($1,$2,$3,$4)
     ON CONFLICT(app_id,account_id) DO UPDATE SET token_hash=excluded.token_hash
-  `).run(randomUUID(), app.id, account, digest(token))
+  `, [randomUUID(), app.id, account, digest(token)])
   ctx.json(200, { subscriptionToken: token })
 }
 
-function authenticated(ctx, app) {
-  const header = ctx.req.headers.authorization
+// Serialize token rotation, revocation, and reminder mutations for this subscription.
+async function authenticated(client, req, app) {
+  const header = req.headers.authorization
   const match = typeof header === 'string' && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header)
-  const subscription = match && ctx.db.prepare('SELECT * FROM notify_subscriptions WHERE app_id=? AND token_hash=?')
-    .get(app.id, digest(match[1]))
+  if (!match) fail(401, 'invalid_subscription')
+  const { rows: [subscription] } = await client.query(
+    'SELECT id FROM notify_subscriptions WHERE app_id=$1 AND token_hash=$2 FOR UPDATE',
+    [app.id, digest(match[1])])
   if (!subscription) fail(401, 'invalid_subscription')
   return subscription
 }
 
 function summary(row) {
-  return { id: row.id, status: row.status, sendAt: new Date(row.send_at).toISOString() }
+  return { id: row.id, status: row.status, sendAt: new Date(Number(row.send_at)).toISOString() }
 }
 
 function scheduleTime(value) {
@@ -217,22 +199,22 @@ async function createReminder(ctx, app) {
   const { db } = ctx
   const now = Date.now()
   let created = false
-  const row = transaction(db, () => {
-    const subscription = authenticated(ctx, app)
-    const existing = db.prepare('SELECT * FROM notify_reminders WHERE subscription_id=? AND request_id=?')
-      .get(subscription.id, requestId)
+  const row = await withTransaction(db, async client => {
+    const subscription = await authenticated(client, ctx.req, app)
+    const { rows: [existing] } = await client.query(
+      'SELECT * FROM notify_reminders WHERE subscription_id=$1 AND request_id=$2', [subscription.id, requestId])
     if (existing) {
       if (existing.requested_at !== requested || existing.route !== route ||
           existing.content !== content || existing.parameters !== parameters) fail(409, 'idempotency_conflict')
       return existing
     }
-    consumeQuota(db, app.owner_id, ctx.config.monthlyQuota, now)
+    await consumeQuota(client, app.owner_id, ctx.config.monthlyQuota, now)
     const id = randomUUID()
     const sendAt = requested ? Date.parse(requested) : now
-    db.prepare(`
+    await client.query(`
       INSERT INTO notify_reminders(id,app_id,subscription_id,request_id,requested_at,content,route,created_at,send_at,next_at,open_code,parameters,status)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued')
-    `).run(id, app.id, subscription.id, requestId, requested, content, route, now, sendAt, Math.max(now, sendAt), route ? secret() : '', parameters)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'queued')
+    `, [id, app.id, subscription.id, requestId, requested, content, route, now, sendAt, Math.max(now, sendAt), route ? secret() : '', parameters])
     created = true
     return { id, status: 'queued', send_at: sendAt }
   })
@@ -242,10 +224,10 @@ async function createReminder(ctx, app) {
 async function changeReminder(ctx, app, id, action) {
   const receipt = action === 'opened' ? await readObject(ctx) : null
   const { db } = ctx
-  const row = transaction(db, () => {
-    const sub = authenticated(ctx, app)
-    const row = db.prepare('SELECT * FROM notify_reminders WHERE id=? AND subscription_id=? AND app_id=?')
-      .get(id, sub.id, app.id)
+  const row = await withTransaction(db, async client => {
+    const sub = await authenticated(client, ctx.req, app)
+    const { rows: [row] } = await client.query(
+      'SELECT * FROM notify_reminders WHERE id=$1 AND subscription_id=$2 AND app_id=$3 FOR UPDATE', [id, sub.id, app.id])
     if (!row) fail(404, 'reminder_not_found')
     const status = action === 'cancel' ? 'cancelled' : 'opened'
     if (action === 'opened') {
@@ -258,20 +240,23 @@ async function changeReminder(ctx, app, id, action) {
     }
     if (row.status === status) return row
     if (action === 'cancel' && row.status !== 'queued') fail(409, 'cannot_cancel')
-    db.prepare('UPDATE notify_reminders SET status=?,lease=NULL,lease_until=NULL WHERE id=?').run(status, id)
+    await client.query('UPDATE notify_reminders SET status=$1,lease=NULL,lease_until=NULL WHERE id=$2', [status, id])
     return { ...row, status }
   })
   ctx.json(200, summary(row))
 }
 
-function unsubscribe(ctx, app) {
+async function unsubscribe(ctx, app) {
   const { db } = ctx
-  transaction(db, () => {
-    const sub = authenticated(ctx, app)
-    db.prepare('UPDATE notify_subscriptions SET token_hash=NULL WHERE id=?').run(sub.id)
-    db.prepare("UPDATE notify_reminders SET status='cancelled' WHERE subscription_id=? AND status='queued'").run(sub.id)
-    // Keep an in-flight attempt observable; revocation also stops it retrying after a later re-enrollment.
-    db.prepare("UPDATE notify_reminders SET stop_retry=1 WHERE subscription_id=? AND status='sending'").run(sub.id)
+  await withTransaction(db, async client => {
+    const sub = await authenticated(client, ctx.req, app)
+    await client.query('UPDATE notify_subscriptions SET token_hash=NULL WHERE id=$1', [sub.id])
+    // Read and transition each reminder while holding its row lock. A provider
+    // failure can requeue a delivery concurrently with this unsubscribe.
+    await client.query(`
+      UPDATE notify_reminders SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
+        stop_retry=1 WHERE subscription_id=$1 AND status IN ('queued','sending')
+    `, [sub.id])
   })
   ctx.json(200, { unsubscribed: true })
 }
@@ -280,74 +265,84 @@ export async function handleNotify(ctx) {
   const match = /^\/v1\/apps\/([^/]+)\/(subscriptions|unsubscribe|reminders(?:\/([^/]+)\/(cancel|opened))?)$/.exec(ctx.url.pathname)
   if (!match) return false
   if (ctx.req.method !== 'POST') fail(405, 'method_not_allowed')
-  const app = ctx.db.prepare('SELECT * FROM apps WHERE id=?').get(match[1])
+  const { rows: [app] } = await ctx.db.query('SELECT * FROM apps WHERE id=$1', [match[1]])
   if (!app) fail(404, 'app_not_found')
   switch (match[2]) {
     case 'subscriptions': await subscribe(ctx, app); break
-    case 'unsubscribe': unsubscribe(ctx, app); break
+    case 'unsubscribe': await unsubscribe(ctx, app); break
     case 'reminders': await createReminder(ctx, app); break
     default: await changeReminder(ctx, app, match[3], match[4])
   }
   return true
 }
 
-function claim(db) {
-  return transaction(db, () => {
-    const now = Date.now()
-    // Expired leases can represent cloud-accepted requests whose response was lost.
-    // Reclaim them using the original reminder ID for every delivery attempt.
-    db.prepare(`
-      UPDATE notify_reminders SET status=CASE WHEN stop_retry=1 THEN 'cancelled' ELSE 'uncertain' END,
-        unknown_delivery=1,lease=NULL,lease_until=NULL
-      WHERE status='sending' AND lease_until<=? AND attempts>=?
-    `).run(now, maxAttempts)
-    db.prepare(`
-      UPDATE notify_reminders SET status='cancelled',lease=NULL,lease_until=NULL
-      WHERE ((status='queued' AND next_at<=?) OR (status='sending' AND lease_until<=?))
-        AND (stop_retry=1 OR subscription_id IN (SELECT id FROM notify_subscriptions WHERE token_hash IS NULL))
-    `).run(now, now)
-    const row = db.prepare(`
-      SELECT r.*,s.account_id FROM notify_reminders r
-      JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
+// A lease can expire after the cloud accepted the send. Preserve that uncertainty
+// while finalizing exhausted or revoked jobs, without blocking another worker.
+async function recoverExpired(db, now) {
+  await db.query(`
+    WITH expired AS (
+      SELECT r.id, (r.stop_retry=1 OR s.token_hash IS NULL) AS revoked
+      FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id
+      WHERE r.status='sending' AND r.lease_until<=$1
+        AND (r.attempts>=$2 OR r.stop_retry=1 OR s.token_hash IS NULL)
+      FOR UPDATE OF r SKIP LOCKED
+    )
+    UPDATE notify_reminders r SET status=CASE WHEN expired.revoked THEN 'cancelled' ELSE 'uncertain' END,
+      unknown_delivery=1,lease=NULL,lease_until=NULL
+    FROM expired WHERE r.id=expired.id
+  `, [now, maxAttempts])
+}
+
+async function claim(db) {
+  const now = Date.now()
+  const { rows } = await db.query(`
+    WITH due AS (
+      SELECT r.id,s.account_id,row_to_json(a) AS app
+      FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
       JOIN apps a ON a.id=r.app_id
-      WHERE ((r.status='queued' AND r.next_at<=?) OR (r.status='sending' AND r.lease_until<=?))
-        AND s.token_hash IS NOT NULL
-      ORDER BY r.next_at,r.id LIMIT 1
-    `).get(now, now)
-    if (!row) return null
-    const lease = randomUUID()
-    if (row.status === 'sending') row.unknown_delivery = 1
-    db.prepare("UPDATE notify_reminders SET status='sending',attempts=attempts+1,lease=?,lease_until=?,unknown_delivery=? WHERE id=?")
-      .run(lease, now + leaseDuration, row.unknown_delivery, row.id)
-    return { row, lease, app: db.prepare('SELECT * FROM apps WHERE id=?').get(row.app_id) }
-  })
+      WHERE ((r.status='queued' AND r.next_at<=$1)
+        OR (r.status='sending' AND r.lease_until<=$1 AND r.attempts<$2))
+        AND s.token_hash IS NOT NULL AND r.stop_retry=0
+      ORDER BY r.next_at,r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+    )
+    UPDATE notify_reminders r SET status='sending',attempts=r.attempts+1,lease=$3,lease_until=$4,
+      unknown_delivery=CASE WHEN r.status='sending' THEN 1 ELSE r.unknown_delivery END
+    FROM due WHERE r.id=due.id RETURNING r.*,due.account_id,due.app
+  `, [now, maxAttempts, randomUUID(), now + leaseDuration])
+  return rows[0]
 }
 
 export async function tick(ctx) {
   const { db, provider } = ctx
-  db.prepare('DELETE FROM notify_limits WHERE expires_at<=?').run(Date.now())
+  const now = Date.now()
+  await db.query(`
+    WITH expired AS (
+      SELECT key FROM notify_limits WHERE expires_at<=$1 FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM notify_limits l USING expired WHERE l.key=expired.key
+  `, [now])
+  await recoverExpired(db, now)
   let count = 0
   while (count < 20) {
-    const job = claim(db)
-    if (!job) break
-    const { row, lease, app } = job
+    const row = await claim(db)
+    if (!row) break
     count++
     try {
       const params = row.route ? { ...JSON.parse(row.parameters), reminderId: row.id, openCode: row.open_code } : {}
-      await provider.send(app, row.account_id, row.id, row.content, row.route, params)
+      await provider.send(row.app, row.account_id, row.id, row.content, row.route, params)
     } catch (error) {
-      const retry = error?.retryable !== false && row.attempts + 1 < maxAttempts
+      const retry = error?.retryable !== false && row.attempts < maxAttempts
       const unknown = row.unknown_delivery === 1 || error?.deliveryUnknown !== false
       const finalStatus = unknown ? 'uncertain' : 'failed'
       const status = retry ? 'queued' : finalStatus
-      db.prepare(`
-        UPDATE notify_reminders SET status=CASE WHEN stop_retry=1 THEN 'cancelled' ELSE ? END,
-          unknown_delivery=?,next_at=?,lease=NULL,lease_until=NULL WHERE id=? AND lease=?
-      `).run(status, Number(unknown), Date.now() + minute * 2 ** row.attempts, row.id, lease)
+      await db.query(`
+        UPDATE notify_reminders SET status=CASE WHEN stop_retry=1 THEN 'cancelled' ELSE $1 END,
+          unknown_delivery=$2,next_at=$3,lease=NULL,lease_until=NULL WHERE id=$4 AND lease=$5
+      `, [status, Number(unknown), Date.now() + minute * 2 ** (row.attempts - 1), row.id, row.lease])
       continue
     }
-    db.prepare("UPDATE notify_reminders SET status='sent',lease=NULL,lease_until=NULL WHERE id=? AND lease=?")
-      .run(row.id, lease)
+    await db.query("UPDATE notify_reminders SET status='sent',lease=NULL,lease_until=NULL WHERE id=$1 AND lease=$2",
+      [row.id, row.lease])
   }
   return count
 }

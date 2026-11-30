@@ -5,12 +5,11 @@ services:
     pull_policy: always
     restart: unless-stopped
     environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?set PUBLIC_ORIGIN}
       WECHAT_APP_ID: ${WECHAT_APP_ID:?set WECHAT_APP_ID}
       WECHAT_APP_SECRET: ${WECHAT_APP_SECRET:?set WECHAT_APP_SECRET}
       CREDENTIAL_KEY: ${CREDENTIAL_KEY:?set CREDENTIAL_KEY}
-    volumes:
-      - notify_data:/app/data
     networks: [dokploy-network]
     expose:
       - "4387"
@@ -20,9 +19,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-
-volumes:
-  notify_data:
 
 networks:
   dokploy-network:

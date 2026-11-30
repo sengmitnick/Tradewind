@@ -1,23 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createTestDatabase } from './test-support/postgres.mjs'
 import { randomBytes } from 'node:crypto'
 import { createService, readConfig } from './server.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { createNotifyClient } from './sdk/notify.js'
 
 test('HTTP workflow from developer login through a queued reminder, restart, open and unsubscribe', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'notify-test-'))
-  const config = { ...readConfig({}, true), dbPath: join(dir, 'demo.sqlite') }
+  const { databaseUrl } = await createTestDatabase(t)
+  const config = readConfig({ DATABASE_URL: databaseUrl }, true)
   let service
-  t.after(async () => {
-    if (service) await service.stop()
-    rmSync(dir, { recursive: true, force: true })
-  })
+  t.after(async () => { if (service) await service.stop() })
   async function start(port) {
-    service = createService(config, { worker: false })
+    service = await createService(config, { worker: false })
     await new Promise(resolve => service.server.listen(port, '127.0.0.1', resolve))
     config.origin = 'http://127.0.0.1:' + service.server.address().port
   }
@@ -123,19 +118,18 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*')
 })
 
-test('live startup requires WeChat credentials, HTTPS origin and matching database key', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'notify-live-'))
-  try {
-    assert.throws(() => readConfig({}), /Configure PUBLIC_ORIGIN/)
-    const env = { PUBLIC_ORIGIN: 'https://notify.example.com', WECHAT_APP_ID: 'wx-test', WECHAT_APP_SECRET: 'dummy',
-      CREDENTIAL_KEY: randomBytes(32).toString('base64') }
-    assert.throws(() => readConfig({ ...env, PUBLIC_ORIGIN: 'http://notify.example.com' }), /HTTPS/)
-    const cfg = { ...readConfig(env), dbPath: join(dir, 'notify.sqlite') }
-    const service = createService(cfg, { worker: false })
-    await service.stop()
-    assert.throws(() => createService({ ...cfg, key: randomBytes(32) }), /does not match/)
-    assert.notEqual(readConfig(env).dbPath, readConfig(env, true).dbPath)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+test('startup requires PostgreSQL; live mode enforces WeChat credentials, HTTPS and its persisted key', async t => {
+  const { databaseUrl } = await createTestDatabase(t)
+  const env = { DATABASE_URL: databaseUrl, PUBLIC_ORIGIN: 'https://notify.example.com',
+    WECHAT_APP_ID: 'wx-test', WECHAT_APP_SECRET: 'dummy', CREDENTIAL_KEY: randomBytes(32).toString('base64') }
+  assert.throws(() => readConfig({ DATABASE_URL: databaseUrl }), /WECHAT_APP_ID/)
+  assert.throws(() => readConfig({ ...env, DATABASE_URL: undefined }), /DATABASE_URL/)
+  assert.throws(() => readConfig({ ...env, PUBLIC_ORIGIN: 'http://notify.example.com' }), /HTTPS/)
+  const cfg = readConfig(env)
+  const service = await createService(cfg, { worker: false })
+  await service.stop()
+  await assert.rejects(createService({ ...cfg, key: randomBytes(32) }), /does not match/)
+  await assert.rejects(createService(readConfig(env, true)), /mode|demo/i)
 })
 
 test('real provider adapter uses each registered agent and verifies Rokid business responses', async () => {
