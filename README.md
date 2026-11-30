@@ -1,6 +1,6 @@
-# 奇讯 · AIUI Notify
+# 奇光来信 · AIUI Notify
 
-为没有自建后端的 AIUI 应用托管 Rokid 眼镜通知。开发者用微信登录，填写应用名称、Rokid 智能体 ID 和开发者 SK，获得平台 App ID。用户在应用内开启提醒后，眼镜端通过一次 HTTPS POST 完成订阅。此后，应用可以逐条指定通知文案、发送时间和可选的跳转页面。应用退出后仍由奇讯按时投递。
+为没有自建后端的 AIUI 应用托管 Rokid 眼镜通知。开发者用微信登录，填写应用名称、Rokid 智能体 ID 和开发者 SK，获得平台 App ID。用户在应用内开启提醒后，眼镜端通过一次 HTTPS POST 完成订阅。此后，应用可以逐条指定通知文案、发送时间和可选的跳转页面。应用退出后仍由奇光来信按时投递。
 
 ## 启动
 
@@ -21,7 +21,7 @@ node server.mjs --demo
 | **Rokid 智能体 ID** | 必填，填写已发布智能体的实际 ID。每次发送写入 `message.agent_id`。创建后固定 |
 | Rokid 开发者 SK | 生产环境必填，属于该智能体的开发者账号。平台加密保存，支持轮换 |
 
-保存后平台生成公开的 `app_…` **App ID**，用于定位奇讯中的应用配置。Rokid 智能体 ID 决定通知来源。开发者可在控制台修改应用名称和轮换 SK，SK 始终由平台服务端使用。
+保存后平台生成公开的 `app_…` **App ID**，用于定位奇光来信中的应用配置。Rokid 智能体 ID 决定通知来源。开发者可在控制台修改应用名称和轮换 SK，SK 始终由平台服务端使用。
 
 ## AIUI 应用接入
 
@@ -30,7 +30,7 @@ node server.mjs --demo
 3. 在应用内提供「开启提醒」和「关闭提醒」。用户点击开启时调用 `await notify.subscribe()`。SDK 通过 `getProfile()` 取得当前 Rokid 账号的 `accountId` 和一次性 `code`，随 `consent: true` 一次提交。平台用该应用登记的 SK 向 Rokid 校验，成功即返回 `subscriptionToken`。SDK 将令牌保存到该应用、该账号的本机存储，`subscribe()` 向调用者返回 `{ subscribed: true }`。订阅无需页面、确认通知或二次点击，也不占用通知额度。如果 Rokid 返回授权提示，应展示给用户。
 4. 在要发送提醒的业务动作中调用 `notify.remind()`，每条请求都传入本次的 `content`。只需提醒用户时发送纯文本；需要打开应用页面时再传 `route` 和所需业务参数。[Rokid 通知下发说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/5-cloud/notifications.md)
 
-Rokid 的 `checkAccountCode` 校验账号与校验码签发智能体的开发者归属。一次性校验码有效期为 5 分钟。接口没有提供独立的第三方 `agentId` 认证结果。同一开发者有多个智能体时，奇讯按请求中的平台 App ID 隔离订阅令牌和投递队列。再次订阅同一应用与账号会换发令牌。[Rokid 服务端校验说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
+Rokid 的 `checkAccountCode` 校验账号与校验码签发智能体的开发者归属。一次性校验码有效期为 5 分钟。接口没有提供独立的第三方 `agentId` 认证结果。同一开发者有多个智能体时，奇光来信按请求中的平台 App ID 隔离订阅令牌和投递队列。再次订阅同一应用与账号会换发令牌。[Rokid 服务端校验说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
 
 在公共模块初始化 SDK，替换正式域名与控制台生成的 App ID。
 
@@ -140,7 +140,7 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 首发免费，每位开发者最多创建 **3 个应用**，每个 **UTC 自然月共用 1,000 条**。仅新建提醒按创建时间计入当月，每条计 1 次。用不同键成功创建两条提醒时占用 2 条。使用同一 `requestId` 重试成功的原请求，合计占用 1 条。订阅、退订、后台投递重试和点击回执均不额外计量。已取消或投递失败的提醒保留原计数。达到上限后新建提醒返回 429，已预约提醒继续投递。升级前已经累计的用量保留原值，历史额度不追溯调整。
 
-极光采用应用级接入凭据，并在免费和付费服务之间区分推送频率及能力。OneSignal 提供免费档，Growth 起价为每月 19 美元，移动推送按活跃用户计量。奇讯首发按条计量，便于开发者在控制台预估消耗。[极光 REST API](https://docs.jiguang.cn/jpush/server/push/server_overview) · [OneSignal 定价](https://onesignal.com/pricing)
+极光采用应用级接入凭据，并在免费和付费服务之间区分推送频率及能力。OneSignal 提供免费档，Growth 起价为每月 19 美元，移动推送按活跃用户计量。奇光来信首发按条计量，便于开发者在控制台预估消耗。[极光 REST API](https://docs.jiguang.cn/jpush/server/push/server_overview) · [OneSignal 定价](https://onesignal.com/pricing)
 
 付费试点建议先测 **39 元/月、10,000 条/月** 的开发者套餐。此价格仅用于访谈与成本测算。观察实际客户的月度提醒量、失败重试、服务器和支持成本后再定价。当前版本只开放免费档，没有支付或自动扣费。
 
@@ -148,7 +148,7 @@ curl -X POST "$NOTIFY_ORIGIN/v1/apps/$APP_ID/reminders" \
 
 这是单服务器、持久磁盘的版本。Web 与投递 Worker 运行在同一 Node 进程，数据库使用 SQLite WAL。需要可写持久卷和持续运行的进程。
 
-1. 准备正式 HTTPS 域名。在微信开放平台完成网站应用审核并配置授权回调域。回调地址为 `https://你的域名/auth/wechat/callback`。网站应用的微信 AppID 用于平台登录，区别于开发者在奇讯创建的通知应用。
+1. 准备正式 HTTPS 域名。在微信开放平台完成网站应用审核并配置授权回调域。回调地址为 `https://你的域名/auth/wechat/callback`。网站应用的微信 AppID 用于平台登录，区别于开发者在奇光来信创建的通知应用。
 2. 复制 `.env.example` 为 `.env`，设置 `PUBLIC_ORIGIN`（正式 HTTPS 源，无末尾斜杠）、`WECHAT_APP_ID`、`WECHAT_APP_SECRET` 和 `CREDENTIAL_KEY`。后者为 32 个随机字节的 Base64，示例文件中有生成命令。数据库与主密钥分别备份，更新服务时沿用原密钥。
 3. 使用 Compose 启动。只将宿主机回环端口暴露给本机反向代理。转发域名全部路径到 `127.0.0.1:4387`，保留浏览器 Origin，启用 HTTPS。确认访问日志只记路径，不保存微信回调查询串、请求体或凭据。
 4. 查看 `/healthz` 和容器状态。备份 `notify_data` 时可暂停服务后快照整个数据卷，或使用 SQLite 一致性备份。恢复时同时恢复对应的 `CREDENTIAL_KEY`。生产环境不启用模拟登录和模拟收件箱。
