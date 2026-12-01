@@ -186,7 +186,9 @@ test('plugin-only HTTP deployment verifies a glasses account and delivers one re
   const manifest = await (await fetch(origin + '/plugins/lingzhu/ai_plugin.json')).json()
   assert.equal(manifest.api.type, 'openapi')
   const definition = await (await fetch(origin + '/plugins/lingzhu/openapi.yaml')).text()
-  assert.ok(definition.includes(env.PUBLIC_ORIGIN))
+  assert.ok(definition.split('\n').includes('  - url: ' + env.PUBLIC_ORIGIN))
+  assert.match(definition, /developerSk:\n\s+type: string\b/)
+  assert.doesNotMatch(definition, /^\s*format:\s*(?:password|date-time)\b/m)
   assert.equal(manifest.auth.type, 'none')
   async function invoke(tool, body) {
     const response = await fetch(origin + '/v1/lingzhu/' + tool, {

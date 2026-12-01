@@ -4,8 +4,8 @@
 
 ## 在资源库创建插件
 
-1. 部署信风推送并确认正式 HTTPS 域名的 `/healthz` 返回 `{"ok":true}`。
-2. 在自己的灵珠空间，新建云端 API 插件「信风推送」。服务地址填信风推送正式 HTTPS 域名。打开 JSON / YAML 编辑器，左栏粘贴 [ai_plugin.json](ai_plugin.json)，右栏粘贴 [openapi.yaml](openapi.yaml)。部署后的 `/plugins/lingzhu/ai_plugin.json` 和 `/plugins/lingzhu/openapi.yaml` 也提供这两份文件。用仓库版 YAML 时，将 `servers[0].url` 的示例域名换成正式域名。
+1. 服务地址为 `https://tradewind.sengclaw.com`。自行部署时，可访问本机部署域名下的 `/healthz` 确认返回 `{"ok":true}`。
+2. 在自己的灵珠空间，新建云端 API 插件「信风推送」。服务地址填上一步的 HTTPS 地址。打开 JSON / YAML 编辑器，左栏粘贴 [ai_plugin.json](ai_plugin.json)，右栏粘贴 [openapi.yaml](openapi.yaml)。部署后的 `/plugins/lingzhu/ai_plugin.json` 和 `/plugins/lingzhu/openapi.yaml` 也提供这两份文件。仓库版 YAML 已填写信风官方域名。自行部署时，使用部署实例提供的 YAML，服务会自动填入该实例的 `PUBLIC_ORIGIN`。
 3. 保存后核对两个工具及输入输出字段，然后在演示工作流中添加插件节点。插件级鉴权选择「无」，私有准备节点的 `developerSk` 绑定开发者自己的 SK。若空间提供密钥变量，优先引用密钥；仅支持固定值时，在权限受控的私有工作流中设置，并限制调试记录和工作流副本的访问。分发给他人的模板保留空值，让使用者填自己的 SK。
 
 | 插件工具 | 由开发者预设 | 运行时输入 | 成功返回 |
@@ -13,7 +13,7 @@
 | `prepareReminder` | `agentId`、`developerSk` | 当前眼镜的 `accountId`、一次性 `code`、确认后的 `consent:true`，以及可选的 `operationId` | `ticket`、`requestId` |
 | `scheduleReminder` | 同一个 `agentId` | `ticket`、`content`、可选的 `sendAt` | `id`、`status`、`sendAt`、`requestId` |
 
-两个工具成功时都返回 HTTP 200。新建提醒的状态为 `queued`。Rokid SK 只在准备时通过 HTTPS 提交，信风服务为后台投递加密保存。SK 的 `password` 标记是输入提示，私密性仍取决于节点配置及所在空间的访问权限。
+两个工具成功时都返回 HTTP 200。新建提醒的状态为 `queued`。Rokid SK 只在准备时通过 HTTPS 提交，信风服务为后台投递加密保存。
 
 ## 接到「信风待办」
 

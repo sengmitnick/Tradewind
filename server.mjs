@@ -132,7 +132,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
           ['/plugins/lingzhu/ai_plugin.json', '/plugins/lingzhu/openapi.yaml'].includes(url.pathname)) {
         const template = readFileSync(resolve(root, '.' + url.pathname), 'utf8')
         res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/yaml; charset=utf-8' })
-        return res.end(template.replaceAll('https://notify.example.com', () => config.origin))
+        return res.end(template.replace(/^  - url: https:\/\/\S+$/m, () => '  - url: ' + config.origin))
       }
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
