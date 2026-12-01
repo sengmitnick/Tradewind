@@ -1,6 +1,6 @@
 services:
   notify:
-    image: ${TRADEWIND_IMAGE:?set TRADEWIND_IMAGE to the published ACR image}
+    image: ${TRADEWIND_IMAGE:-qinglion-registry.cn-hangzhou.cr.aliyuncs.com/sengclaw/tradewind:latest}
     platform: linux/amd64
     pull_policy: always
     restart: unless-stopped

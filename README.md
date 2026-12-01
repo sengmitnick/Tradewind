@@ -170,7 +170,7 @@ node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
 
 ### 在 Dokploy 创建 Web 应用
 
-1. 创建 **Application**，在 **General** 选择 **Docker** 镜像源，将 GitHub Actions 发布摘要中的完整镜像引用填入 **Docker Image**。私有 ACR 的 Registry URL 为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com`，配置有拉取权限的用户名和密码。
+1. 创建 **Application**，在 **General** 选择 **Docker** 镜像源，在 **Docker Image** 填入 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com/sengclaw/tradewind:latest`。私有 ACR 的 Registry URL 为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com`，配置有拉取权限的用户名和密码。
 2. 在 **Environment** 填写下列三项即可运行灵珠插件。数据库连接串使用 Web 容器可以访问的主机名，例如 Dokploy PostgreSQL 服务的内部主机名。将用户名和密码中的特殊字符做 URL 编码，并按数据库提供方的要求保留 TLS 连接参数。
 
    ```dotenv
@@ -183,17 +183,17 @@ node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
 
    运行 `openssl rand -base64 32` 生成主密钥并独立备份。后续更新和恢复沿用原值，开发者在控制台登记的 Rokid SK 由该密钥加密。
 3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。启用微信登录时，在微信开放平台的网站应用配置中将授权回调域设为该域名，程序使用的回调地址为 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
-4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。更新时在 Docker Image 中换用新版本的镜像引用并重新部署。
+4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。后续发布成功后，重新部署即可拉取新的 `latest` 镜像。
 
 ### GitHub Actions 发布到阿里云 ACR
 
-[Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的服务代码、依赖、测试或镜像配置变更时运行，也可手动运行并填写版本标签。工作流使用临时 PostgreSQL 运行测试，随后构建并推送 `linux/amd64` 镜像，再按 digest 拉回镜像，从容器检查连接了 PostgreSQL 的 `/healthz`。
+[Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的服务代码、依赖、测试或镜像配置变更时运行，也可手动运行并填写版本标签。工作流使用临时 PostgreSQL 运行测试，随后构建并推送 `linux/amd64` 镜像，再拉取 `latest`，核对其 digest 与本次构建一致，启动容器检查连接了 PostgreSQL 的 `/healthz`。
 
-在 GitHub 的 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `ACR_USERNAME` 和 `ACR_PASSWORD`，账号需要对镜像仓库有推送权限。每次发布产生 `main` 与 `sha-<短提交号>` 标签。成功运行的 Summary 提供可填入 Dokploy 的完整镜像引用。
+在 GitHub 的 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `ACR_USERNAME` 和 `ACR_PASSWORD`，账号需要对镜像仓库有推送权限。每次发布都会更新部署使用的 `latest` 标签，并保留 `main` 和 `sha-<短提交号>` 供已有部署和版本回退使用。
 
 ### 其他部署方式
 
-- **Raw Compose** 可使用 [compose.production.yml](compose.production.yml)。除上述三项外，再将 `TRADEWIND_IMAGE` 设为已发布镜像的完整引用。
+- **Raw Compose** 可使用 [compose.production.yml](compose.production.yml)。默认拉取 `latest`。需要固定版本时可用 `TRADEWIND_IMAGE` 指定完整镜像引用。
 - **从源码构建** 可复制 [.env.example](.env.example) 为 `.env`，填入连接信息和对应入口的凭据，运行 `docker compose up -d --build`。通过反向代理将正式域名转发到 `127.0.0.1:4387`。
 - **直接运行 Node** 可在源码目录执行 `npm ci --omit=dev` 和 `npm start`，用进程管理器守护 Web 和定时投递进程。
 
