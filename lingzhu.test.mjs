@@ -26,7 +26,7 @@ async function setup(t, quota = 1000) {
   }
   async function post(action, input, version = 'v1') {
     let response
-    assert.equal(await handleLingzhu({ db, config, provider, seal: vault.seal,
+    assert.equal(await handleLingzhu({ db, config, provider, seal: vault.seal, open: vault.open,
       req: { method: 'POST', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
       url: new URL('/' + version + '/lingzhu/' + action, 'https://localhost'), body: async () => input,
       json(code, value) { response = { code, ...value } } }), true)
@@ -45,6 +45,51 @@ async function setup(t, quota = 1000) {
 }
 
 const proof = { developerSk: 'alpha-sk', agentId: 'alpha', accountId: 'self', code: 'self:code1', consent: true, operationId: 'todo-1' }
+
+test('AIUI workflow forwards scoped reminders, pagination and errors as final text', async t => {
+  const { db, post } = await setup(t)
+  async function invoke(input, accountId = 'wearer') {
+    const question = typeof input === 'string' ? input : JSON.stringify(input)
+    const response = await post('workflow', { agentId: 'alpha', developerSk: 'alpha-sk', accountId, question }, 'v2')
+    assert.equal(response.code, 200)
+    assert.match(response.reply, /^TRADEWIND_RESULT\n/)
+    return JSON.parse(response.reply.split('\n')[1])
+  }
+
+  assert.deepEqual(await invoke('查询'), { protocol: 'tradewind-reminders-v1' })
+  assert.deepEqual(await invoke('十分钟后提醒我开会'), { error: 'invalid_workflow_input' })
+  assert.deepEqual(await invoke({ op: 'unknown' }), { error: 'unknown_operation' })
+  assert.deepEqual(await invoke({ op: 'list', accountId: 'other' }), { error: 'account_mismatch' })
+  assert.deepEqual(await invoke({ op: 'list' }, ''), { error: 'invalid_account_id' })
+  assert.deepEqual(await invoke({ op: 'list' }), { items: [], nextCursor: '' })
+  const schedule = { op: 'schedule', accountId: 'wearer', content: '归还图书', sendAt: new Date(Date.now() + 60_000).toISOString() }
+  const prepared = await invoke({ op: 'prepare', operationId: 'book' })
+  assert.deepEqual(await invoke({ op: 'prepare', operationId: 'book' }), prepared)
+  assert.deepEqual(await invoke({ ...schedule, requestId: prepared.requestId, sendAt: '' }), { error: 'invalid_send_at' })
+  const first = await invoke({ ...schedule, requestId: prepared.requestId })
+  assert.equal(first.status, 'queued')
+  assert.deepEqual(await invoke({ ...schedule, requestId: prepared.requestId }), first)
+  const secondRequest = await invoke({ op: 'prepare', operationId: 'meeting' })
+  const second = await invoke({ ...schedule, content: '参加会议', requestId: secondRequest.requestId })
+  const page = await invoke({ op: 'list', limit: 1 }, JSON.stringify('wearer'))
+  assert.equal(page.items.length, 1)
+  assert.ok(page.nextCursor)
+  assert.equal(page.items[0].accountId, 'wearer')
+  assert.equal(page.items[0].canCancel, true)
+  const last = await invoke({ op: 'list', limit: 1, cursor: page.nextCursor })
+  assert.equal(last.nextCursor, '')
+  assert.deepEqual(new Set([page.items[0].id, last.items[0].id]), new Set([first.id, second.id]))
+  assert.deepEqual(await invoke({ op: 'list', cursor: page.nextCursor }, 'other'), { error: 'invalid_cursor' })
+  assert.deepEqual(await invoke({ op: 'list' }, 'other'), { items: [], nextCursor: '' })
+  assert.deepEqual(await invoke({ op: 'cancel', id: first.id }, 'other'), { error: 'reminder_not_found' })
+  const cancelled = await invoke({ op: 'cancel', id: first.id })
+  assert.deepEqual(cancelled, { id: first.id, status: 'cancelled', sendAt: first.sendAt })
+  assert.deepEqual(await invoke({ op: 'cancel', id: first.id }), cancelled)
+  await db.query("UPDATE notify_reminders SET status='sent' WHERE id=$1", [second.id])
+  assert.deepEqual(await invoke({ op: 'cancel', id: second.id }), { error: 'cannot_cancel' })
+  assert.equal((await invoke({ op: 'list', status: 'cancelled' })).items[0].canCancel, false)
+  assert.equal((await db.query('SELECT id FROM notify_reminders')).rowCount, 2)
+})
 
 test('Lingzhu plugin scopes a single-use proof to its account and agent and accepts retries without duplicate reminders', async t => {
   const { checked, config, db, post, sent, tick } = await setup(t, 2)

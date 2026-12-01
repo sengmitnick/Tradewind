@@ -84,7 +84,7 @@ async function prepare(ctx, agentId, data) {
     await client.query(`INSERT INTO lingzhu_tickets(proof_hash,ticket_hash,request_id,subscription_id,token_hash,expires_at)
       VALUES ($1,$2,$3,$4,$5,$6)`, [proofHash, ticketHash, requestId, sub.id, sub.token_hash, now + ticketLifetime])
   })
-  ctx.json(200, { ticket, requestId })
+  return { ticket, requestId }
 }
 
 async function schedule(ctx, agentId, data) {
@@ -105,7 +105,7 @@ async function schedule(ctx, agentId, data) {
     if (!sub) fail(403, 'invalid_ticket')
     return sub
   })
-  ctx.json(200, { ...reminder, requestId: app.request_id })
+  return { ...reminder, requestId: app.request_id }
 }
 
 // A request ID is an idempotency key only. The signature lets us issue IDs
@@ -114,7 +114,7 @@ function issueRequestId(ctx, agentId, data) {
   const operation = data.operationId == null || data.operationId === '' ? randomUUID() : validated(data.operationId, 128)
   const seed = keyFor(ctx.config.key, 'v2-operation', agentId, operation)
   const signature = keyFor(ctx.config.key, 'v2-request', agentId, seed)
-  ctx.json(200, { requestId: 'tw2.' + seed + '.' + signature })
+  return { requestId: 'tw2.' + seed + '.' + signature }
 }
 
 function checkRequestId(key, agentId, value) {
@@ -158,7 +158,7 @@ async function scheduleWithRequestId(ctx, agentId, data) {
     if (!sub || subscriptions.some(row => !row.token_hash)) fail(403, 'subscription_revoked')
     return sub
   })
-  ctx.json(200, { ...reminder, requestId: data.requestId })
+  return { ...reminder, requestId: data.requestId }
 }
 
 const tools = new Map([
@@ -167,6 +167,7 @@ const tools = new Map([
   ['/v2/lingzhu/prepare', issueRequestId],
   ['/v2/lingzhu/schedule', scheduleWithRequestId],
   ['/v2/lingzhu/cancel', cancelReminder],
+  ['/v2/lingzhu/workflow', invokeReminderWorkflow],
 ])
 
 const reminderStatuses = new Set(['queued', 'sending', 'sent', 'opened', 'failed', 'uncertain', 'cancelled'])
@@ -210,7 +211,7 @@ async function cancelReminder(ctx, agentId, data) {
     await client.query("UPDATE notify_reminders SET status='cancelled',lease=NULL,lease_until=NULL WHERE id=$1", [id])
     return { ...row, status: 'cancelled' }
   })
-  ctx.json(200, reminderSummary(reminder))
+  return reminderSummary(reminder)
 }
 
 async function listReminders(ctx) {
@@ -227,6 +228,10 @@ async function listReminders(ctx) {
   if ([...params.keys()].some(name => /^(?:developerSk|x-developer-sk)$/i.test(name))) fail(400, 'credential_in_query')
   const agentId = validated(params.get('agentId'), 128)
   const accountId = params.get('accountId')
+  return findReminders(ctx, agentId, sk, accountId, params)
+}
+
+async function findReminders(ctx, agentId, sk, accountId, params) {
   const status = params.get('status') || null
   if (status !== null && !reminderStatuses.has(status)) fail(400, 'invalid_status')
   const limitText = params.get('limit') ?? '50'
@@ -267,14 +272,59 @@ async function listReminders(ctx) {
     }
     return { ...item, createdAt: new Date(Number(created_at)).toISOString(), sendAt: new Date(Number(send_at)).toISOString() }
   })
-  ctx.json(200, { items, nextCursor })
+  return { items, nextCursor }
+}
+
+// The workflow binds credentials and the signed-in recipient outside USER_INPUT.
+// A transport success lets the End node forward business errors through the same text stream.
+async function invokeReminderWorkflow(ctx, agentId, { developerSk, accountId, question }) {
+  const reply = value => ({ reply: 'TRADEWIND_RESULT\n' + JSON.stringify(value) })
+  try {
+    const account = normalizeLingzhuAccountId(accountId)
+    const sk = validated(developerSk, 4096)
+    if (question === '查询') return reply({ protocol: 'tradewind-reminders-v1' })
+    if (typeof question !== 'string') fail(400, 'invalid_workflow_input')
+    let input
+    try { input = JSON.parse(question) } catch { fail(400, 'invalid_workflow_input') }
+    if (!input || Array.isArray(input) || typeof input !== 'object') fail(400, 'invalid_workflow_input')
+    if (input.accountId !== undefined && normalizeLingzhuAccountId(input.accountId) !== account) {
+      fail(403, 'account_mismatch')
+    }
+    switch (input.op) {
+      case 'prepare':
+        return reply(issueRequestId(ctx, agentId, { operationId: validated(input.operationId, 128) }))
+      case 'schedule': {
+        // This AIUI protocol requires a time even though the generic plugin also allows immediate delivery.
+        if (!input.sendAt || typeof input.sendAt !== 'string') fail(400, 'invalid_send_at')
+        const { requestId, content, sendAt, route, parameters } = input
+        return reply(await scheduleWithRequestId(ctx, agentId, { developerSk: sk, accountId: account, requestId, content, sendAt, route, parameters }))
+      }
+      case 'list': {
+        const params = new URLSearchParams()
+        if (input.limit !== undefined) {
+          if (!Number.isInteger(input.limit)) fail(400, 'invalid_limit')
+          params.set('limit', String(input.limit))
+        }
+        if (input.cursor !== undefined) params.set('cursor', validated(input.cursor, 2200))
+        if (input.status !== undefined) params.set('status', validated(input.status, 32))
+        return reply(await findReminders(ctx, agentId, sk, account, params))
+      }
+      case 'cancel':
+        return reply(await cancelReminder(ctx, agentId, { developerSk: sk, accountId: account, id: input.id }))
+      default:
+        fail(400, 'unknown_operation')
+    }
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500) return reply({ error: error.code })
+    throw error
+  }
 }
 
 export async function handleLingzhu(ctx) {
   if (ctx.url.pathname === '/v2/lingzhu/reminders') {
     if (!ctx.config.plugin) fail(404, 'not_found')
     if (ctx.req.method !== 'GET') fail(405, 'method_not_allowed')
-    await listReminders(ctx)
+    ctx.json(200, await listReminders(ctx))
     return true
   }
   const tool = tools.get(ctx.url.pathname)
@@ -283,6 +333,6 @@ export async function handleLingzhu(ctx) {
   if (ctx.req.method !== 'POST') fail(405, 'method_not_allowed')
   const data = await readObject(ctx)
   const agentId = validated(data.agentId, 128)
-  await tool(ctx, agentId, data)
+  ctx.json(200, await tool(ctx, agentId, data))
   return true
 }

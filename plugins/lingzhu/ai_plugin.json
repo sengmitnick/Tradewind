@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "name_for_model": "tradewind_push",
   "name_for_human": "信风推送",
-  "description_for_model": "预约提醒时先调用 prepareReminder 领取 requestId。用户确认后调用 scheduleReminder，重试时复用原 requestId 和发送内容。查询本人待发送提醒时，用 listReminders 绑定当前会话的 accountId，并将 status 设为 queued。用户选择并确认取消某条 canCancel 为 true 的提醒后，调用 cancelReminder，传入这条提醒的 id。开发者可在私有工作流中按 agentId 查询整个智能体。",
+  "description_for_model": "接入信风提醒 AIUI 时使用 invokeReminderWorkflow 原样转发程序协议并绑定当前会话账号，仅在私有工作流中配置开发者参数。自主编排预约提醒时先调用 prepareReminder 领取 requestId。用户确认后调用 scheduleReminder，重试时复用原 requestId 和发送内容。查询本人待发送提醒时，用 listReminders 绑定当前会话的 accountId，并将 status 设为 queued。用户选择并确认取消某条 canCancel 为 true 的提醒后，调用 cancelReminder，传入这条提醒的 id。开发者可在私有工作流中按 agentId 查询整个智能体。",
   "description_for_human": "为 Rokid 眼镜预约即时或定时提醒，按账号和状态查询通知，取消选中的待发送提醒。",
   "auth": {
     "type": "none",

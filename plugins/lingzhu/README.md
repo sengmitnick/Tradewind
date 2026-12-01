@@ -1,9 +1,10 @@
 # 在灵珠使用信风推送
 
-信风推送提供领号、预约、查询和取消四个工具。创建待办时可以先领取请求 ID，用户确认提醒后再用这个 ID 预约通知。用户随时可以查出自己的待发送提醒，选中一条取消。开发者在自己的灵珠工作流中配置 AIUI 智能体 ID 和 Rokid SK，眼镜用户无需登录信风或微信。
+信风推送提供领号、预约、查询和取消四个工具，以及供「信风提醒」AIUI 调用的工作流工具。创建提醒时可以先领取请求 ID，用户确认后再用这个 ID 预约通知。用户随时可以查出自己的待发送提醒，选中一条取消。开发者在自己的灵珠工作流中配置 AIUI 智能体 ID 和 Rokid SK，眼镜用户无需登录信风或微信。
 
 | 灵珠工具 | 开发者配置 | 本次调用的输入 | 成功返回 |
 | --- | --- | --- | --- |
+| `invokeReminderWorkflow` 接入信风提醒 | `agentId`、`developerSk`、当前会话 `accountId` | 开始节点的 `USER_INPUT` 绑定到 `question` | `reply` 正文 |
 | `prepareReminder` 领取请求 ID | `agentId` | 可选 `operationId` | `requestId` |
 | `scheduleReminder` 预约通知 | 同一 `agentId`、所属开发者的 `developerSk` | `requestId`、`accountId`、`content`；可选 `sendAt`、`route`、`parameters` | `id`、`status`、`sendAt`、`requestId` |
 | `listReminders` 查询通知 | `agentId`、私有请求头 `developerSk` | 可选 `accountId`、`status`、`limit`、`cursor` | `items`、`nextCursor` |
@@ -63,47 +64,51 @@ Content-Type: application/json
 
 若用户选择后投递已开始，取消会返回 `409 cannot_cancel`。重新查询列表并显示最新状态即可。若返回 404，请核对账号、智能体和所选通知 ID。
 
-## 接到信风待办
+## 接入「信风提醒」AIUI
 
-AIUI 应用中配置**承载工作流的灵珠智能体 ID**，插件节点的 `agentId` 填**接收通知的 AIUI 应用的智能体 ID**。「信风待办」从当前会话的 `getProfile()` 读取 `accountId`。领取请求 ID 和预约通知都无需手机号、`code` 或 `consent` 字段。[配套 AIUI 应用](https://github.com/sengmitnick/tradewind-todo)
+「两小时后提醒我交报名表」「有哪些提醒」「取消交报名表那条」由眼镜应用处理。应用从语音取得文案和时间，根据实际查询结果处理重名选择和取消确认，再用 `invokeAgentApi` 把结构化请求发给灵珠。[配套 AIUI 应用](https://github.com/sengmitnick/tradewind-todo)
 
-1. **解析应用输入。** 两次 `invokeAgentApi` 调用的 `body.question` 均为 JSON 字符串。工作流开始节点的 `USER_INPUT` 传入 Python 代码节点的 `input`，节点声明字符串输出 `op`、`operationId`、`requestId`、`accountId`、`content`、`sendAt`。示例应用会传入明确的发送时间。
+### 连接工作流
 
-   ```python
-   import json
+部署提供 `/v2/lingzhu/workflow` 的信风推送版本后，在灵珠更新上面的插件 JSON 和 OpenAPI YAML，检查工具列表中有 **invokeReminderWorkflow**。可以为 AIUI 建立独立工作流，保留之前通过工具试运行的工作流。
 
-   async def main(args):
-       data = json.loads(args.params["input"])
-       if data.get("op") not in ("prepare", "schedule"):
-           raise ValueError("unknown_operation")
-       return {k: data.get(k, "") for k in (
-           "op", "operationId", "requestId", "accountId", "content", "sendAt"
-       )}
-   ```
+```text
+开始 → get_account_info → invokeReminderWorkflow → 结束
+```
 
-2. **按操作选择工具。** 当 `op` 为 `prepare`，调用 `prepareReminder`，`agentId` 用固定配置，`operationId` 取应用保存的待办 ID。若工作流不使用待办 ID，可省略整个可选字段。应用保存返回的 `requestId`。
-3. **用户确认后预约。** 当 `op` 为 `schedule`，调用 `scheduleReminder`。`agentId` 和 `developerSk` 用开发者配置，其他值来自该次提醒。`accountId` 决定收件人，私有演示工作流可以固定绑定本人的测试账号。面向多用户开放的工作流应从可信的当前会话绑定收件人，避免对话模型或用户输入任意指定收件人。
-4. **返回工具结果。** 给两个分支分别接 Python 代码节点，各声明一个字符串输出 `reply`。领取分支仅映射 `requestId`，预约分支映射 `id,status,sendAt,requestId`。工具执行成功后按下例输出，失败则走节点失败出口。
+| 工作流位置 | 绑定 |
+| --- | --- |
+| 工具输入 `question` | 开始节点的 `USER_INPUT`，类型 String，原样传入 |
+| 工具输入 `accountId` | 灵珠账号工具 `get_account_info.accountId` |
+| 工具输入 `agentId` | 私有配置，填接收通知的 **AIUI 应用智能体 ID** |
+| 工具输入 `developerSk` | 私有配置，填该应用开发者的 Rokid SK |
+| 结束节点 | 选择「返回文本」，变量 `output` 引用 `invokeReminderWorkflow.reply`，回答内容只填 `{{output}}`，开启流式输出 |
 
-   ```python
-   import json
+发布工作流，并在专供该应用调用的外层灵珠智能体上绑定和发布它。把**外层灵珠智能体的 Bot ID** 填入 AIUI 的本地配置 `workflowAgentId`。SK 只保存在灵珠的私有配置，试运行时关闭「保存调试结果为工具使用示例」。代码库和分发模板使用占位符。首次设置应先在工作流编辑器里确认开始节点唯一的下游是取账号，再进协议工具。旧演示工作流可能将未识别输入当作通知文案。
 
-   async def main(args):
-       return {"reply": "TRADEWIND_RESULT\n" + json.dumps(dict(args.params), ensure_ascii=False)}
-   ```
+### 输入与回包
 
-5. 两个分支接同一个汇总节点。添加可选字符串输入 `prepared`、`scheduled`，分别引用两个分支的 `reply`。结束节点选择「返回文本」，正文填 `{{output}}`，变量引用汇总节点的 `output` 并开启流式输出。发布工作流后，通过绑定它的外层灵珠智能体调用。
+应用首次连接会发送一条纯文本 `查询`。工具对这条精确匹配的请求仅返回能力标记。AIUI 收到的结束正文应包含两行：
 
-   ```python
-   async def main(args):
-       reply = args.params.get("prepared") or args.params.get("scheduled")
-       if not reply:
-           raise ValueError("missing_tool_result")
-       return {"output": reply}
-   ```
+```text
+TRADEWIND_RESULT
+{"protocol":"tradewind-reminders-v1"}
+```
 
-## 演示与重试
+后续 `body.question` 均是下表字段构成的一个 JSON 字符串。工具使用服务端配置的智能体及当前会话账号。若请求也包含 `accountId`，它必须与会话账号相符。账号缺失、身份不符、格式错误或未知操作均返回错误。
 
-打开「信风待办」，单击预约「30 秒后把分享资料发给大家」。看到「提醒已预约」后退出应用，等到约定时间查看眼镜通知。
+| op | 应用传入的业务字段 | 标记下一行的 JSON |
+| --- | --- | --- |
+| `prepare` | 本次提醒唯一的 `operationId`，重试沿用原值 | `{requestId}` |
+| `schedule` | `accountId,requestId,content,sendAt`，发送时间带时区；有跳转需求时支持 `route,parameters` | `{id,status,sendAt,requestId}` |
+| `list` | `accountId,limit`，首请求省略 `cursor`；后续传上一页非空的 `nextCursor` | `{items,nextCursor}` |
+| `cancel` | `accountId,id`，使用当前用户确认的提醒 ID | `{id,status,sendAt}`，成功时 `status` 为 `cancelled` |
 
-模拟网络重试时，沿用同一请求 ID、收件人、文案及原发送时间，预约工具会返回同一条记录。若首次领取 ID 时丢了响应，同一智能体用原 `operationId` 再次领取即可。每条新待办使用自己的 `operationId`。
+查看全部历史与待提醒时，应用读取当前账号所有状态，翻页至 `nextCursor` 为空，再按提醒时间展示。列表中的 `accountId`、`status` 和 `canCancel` 都来自云端。只有返回 `items: []` 且 `nextCursor: ""` 才代表这一页确实为空。执行取消时会再次检查状态，若同时开始投递，返回 `{"error":"cannot_cancel"}`。失败回包的 `error` 出现在同一个 `TRADEWIND_RESULT` 标记之后；网络中断可能没有回包。预约响应丢失时沿用相同的 `requestId`、文案、收件人和原定发送时间重试。
+
+### 演示前验证
+
+1. 在新工作流试运行输入纯文本 `查询`，确认收到上述能力标记。该调用不会入队。
+2. 输入 `{"op":"list","limit":1}`，用当前真实账号核对一条已知提醒和它的状态。有下一页时，在下一次请求带上返回的游标。
+3. 用临时生成的全新 UUID 当 `id`，输入 `{"op":"cancel","id":"<全新 UUID>"}`。应返回 `reminder_not_found`，账号原有提醒记录保持原状。这一步验证错误回包。
+4. 在眼镜说「两分钟后提醒我交报名表」，确认真实预约后说「我有哪些提醒」。记下时间和内容，再说「取消交报名表的提醒」，确认后在历史里查看其最新状态。另建一条用于等待投递，核对眼镜实际收到的通知。

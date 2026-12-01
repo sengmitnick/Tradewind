@@ -2,13 +2,11 @@
 
 为没有自建后端的 AIUI 应用托管 Rokid 眼镜通知。开发者用微信登录，填写应用名称、Rokid 智能体 ID 和开发者 SK，获得平台 App ID。用户在应用内开启提醒后，眼镜端通过一次 HTTPS POST 完成订阅。此后，应用可以逐条指定通知文案、发送时间和可选的跳转页面。应用退出后仍由信风推送按时投递。
 
-## 周末分享 · 信风待办
+## 周末分享 · 信风提醒
 
-[灵珠插件及工作流配置](plugins/lingzhu/) · [信风待办 AIUI 示例](https://github.com/sengmitnick/tradewind-todo)
+戴上眼镜说「两分钟后提醒我发资料」即可预约。用户也能问「我还有哪些提醒」、查看已经到点或已取消的记录，或说「取消第二条」并确认。列表与投递状态来自 PostgreSQL 中当前账号的真实记录。[信风提醒 AIUI 示例](https://github.com/sengmitnick/tradewind-todo)
 
-灵珠插件无需微信登录。第一步用 AIUI 智能体 ID 领取 `requestId`，可以在用户确认前调用。用户在待办应用中确认提醒后，第二步才提交当前 Rokid 账号 ID、文案和发送时间。开发者将 Rokid SK 配置在自己的预约节点中。同一条待办重试时使用原 `requestId`。
-
-`listReminders` 可随时查询通知。开发者在私有查询节点配置 `developerSk` 请求头，传 `agentId` 查看整个智能体。用户查看自己的待发送提醒时，将 `accountId` 绑定到当前账号，并传 `status=queued`。用户从列表选中一条 `canCancel` 为 `true` 的提醒并确认后，将该条的 `id` 传给 `cancelReminder`。返回 `cancelled` 表示取消成功。
+灵珠插件支持免微信登录。工作流为每次预约领取并复用插件签发的 `requestId`，将开发者 SK 存在私有节点，使用当前 Rokid 账号收发和管理提醒。开发者配置的 AIUI 智能体 ID 决定通知来源。眼镜端的灵珠 Bot ID 用于调用工作流。[灵珠插件及工作流配置](plugins/lingzhu/)
 
 ## 启动
 
