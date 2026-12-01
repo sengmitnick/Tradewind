@@ -91,6 +91,7 @@ function renderNav(path) {
   nav.setAttribute('aria-label', '导航')
   if (model.user) nav.append(link('控制台', '#'))
   nav.append(link('接入文档', '#guide'), link('定价', '#plan'))
+  if (model.adminEnabled) nav.append(link('队列管理', '/admin'))
   nav.querySelectorAll('a').forEach(anchor => {
     if (anchor.getAttribute('href') === '#' + path) anchor.setAttribute('aria-current', 'page')
   })

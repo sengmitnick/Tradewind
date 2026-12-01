@@ -187,6 +187,14 @@ node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
 3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。启用微信登录时，在微信开放平台的网站应用配置中将授权回调域设为该域名，程序使用的回调地址为 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
 4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。后续发布成功后，重新部署即可拉取新的 `latest` 镜像。
 
+### 队列管理与调试通知
+
+在 Dokploy 的 **Environment** 增加 `ADMIN_TOKEN`，用 `openssl rand -hex 32` 生成独立的管理令牌，保存后重新部署。管理员打开 `${PUBLIC_ORIGIN}/admin`（首页也有「队列管理」入口），输入令牌即可查看所有应用的队列，包括灵珠插件和 SDK 提交的提醒。留空时管理后台关闭。令牌仅交给平台运维人员，网站微信登录、开发者 SK 和设备订阅令牌各自使用原来的入口。
+
+1. 在待投递列表按应用、智能体和脱敏的接收账号定位一条提醒，查看预约时间与投递状态。
+2. 选中该提醒，填写调试文案，核对目标和预览后确认。平台向同一应用、同一有效订阅创建一条独立的即时纯文本通知。调试不占用开发者额度，原提醒继续按原时间和内容投递。
+3. 在调试记录中刷新查看结果。每次确认最多向 Rokid 发起一次投递；「云端已受理」表示 Rokid 已接受消息。若结果待确认，可先查看设备，避免重复打扰接收人。
+
 ### GitHub Actions 发布到阿里云 ACR
 
 [Publish Tradewind Image](https://github.com/sengmitnick/Tradewind/actions/workflows/publish-tradewind.yml) 在 `main` 上的服务代码、依赖、测试或镜像配置变更时运行，也可手动运行并填写版本标签。工作流使用临时 PostgreSQL 运行测试，随后构建并推送 `linux/amd64` 镜像，再拉取 `latest`，核对其 digest 与本次构建一致，启动容器检查连接了 PostgreSQL 的 `/healthz`。

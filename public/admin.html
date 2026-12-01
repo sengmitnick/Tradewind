@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f5f8f5">
+  <title>队列管理 · 信风推送</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/admin.css">
+  <script defer src="/admin.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header id="mast">
+    <div class="bar">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>信风推送</a>
+      <nav class="nav" aria-label="平台导航">
+        <a href="/">开发者控制台</a>
+        <button id="logout" type="button" hidden>退出管理</button>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap workspace">
+    <h1>队列管理</h1>
+    <form id="login" class="panel admin-login" autocomplete="off">
+      <label class="field" for="token">管理员令牌
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+      </label>
+      <p class="note">使用部署时设置的 ADMIN_TOKEN 进入管理后台。</p>
+      <div class="actions"><button class="button primary" id="enter" type="submit">进入后台</button></div>
+      <p id="login-result" class="error" role="status"></p>
+    </form>
+
+    <section id="dashboard" class="panel queue-panel" aria-label="通知队列" hidden>
+      <div class="queue-tools">
+        <div class="queue-views" aria-label="队列视图" role="group">
+          <button type="button" id="pending" aria-pressed="true">待投递队列</button>
+          <button type="button" id="debug" aria-pressed="false">调试记录</button>
+        </div>
+        <div class="queue-refresh">
+          <span id="updated" class="note"></span>
+          <button id="refresh" class="button small" type="button">刷新</button>
+        </div>
+      </div>
+      <p id="notice" class="admin-message" role="status"></p>
+      <p id="queue-state" class="queue-state" role="status"></p>
+      <table id="queue-table" hidden>
+        <thead>
+          <tr><th scope="col">目标应用与账号</th><th scope="col">通知内容</th><th scope="col">发送时间与进度</th><th id="action-head" scope="col">操作</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div id="pagination" class="pagination" hidden><button type="button" id="more" class="button small">加载更多</button></div>
+    </section>
+    <noscript>请开启 JavaScript 以使用管理后台。</noscript>
+  </main>
+
+  <dialog id="composer" aria-labelledby="composer-title">
+    <div class="dialog-head">
+      <h2 id="composer-title">调试通知</h2>
+      <button type="button" id="close" class="subtle">关闭</button>
+    </div>
+    <dl class="target-info">
+      <dt>目标应用</dt><dd id="target-app"></dd>
+      <dt>应用 ID</dt><dd id="target-app-id" class="mono"></dd>
+      <dt>智能体 ID</dt><dd id="target-agent" class="mono"></dd>
+      <dt>收件账号</dt><dd id="target-account" class="mono"></dd>
+      <dt>来源预约</dt><dd id="target-source" class="mono"></dd>
+    </dl>
+    <form id="compose-form">
+      <label for="content" class="field">调试文案
+        <textarea id="content" rows="3" required></textarea>
+      </label>
+      <p class="note">最多 256 字。测试通知会单独投递到上述账号，原预约继续按计划执行。</p>
+      <div class="actions"><button class="button primary" type="submit">预览通知</button></div>
+    </form>
+    <div id="preview" hidden>
+      <strong>即将发送的内容</strong>
+      <p class="message-preview" id="preview-content"></p>
+      <div class="actions">
+        <button type="button" class="button primary" id="send">发送一次</button>
+        <button type="button" class="button" id="edit">修改文案</button>
+      </div>
+    </div>
+    <p id="send-result" class="admin-message" role="status"></p>
+  </dialog>
+</body>
+</html>

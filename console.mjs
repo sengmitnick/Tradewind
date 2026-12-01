@@ -177,6 +177,7 @@ async function getConsole(ctx, user) {
   const { db, config } = ctx
   const capabilities = {
     pluginReady: Boolean(config.plugin), demo: localDemo(ctx), maxApps: config.maxApps,
+    adminEnabled: Boolean(config.adminToken),
     wechatReady: Boolean(!config.demo && config.wechatId && config.wechatSecret),
   }
   if (!user) {

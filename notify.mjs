@@ -5,6 +5,9 @@ const minute = 60_000
 const hour = 60 * minute
 const maxAttempts = 4
 const leaseDuration = 2 * minute
+// Stored stop_retry values: 0 = ordinary job, 1 = revoked, 2 = one-shot admin job.
+// Older workers claim only value 0, including during rolling deploys or rollbacks.
+export const adminSendOnce = 2
 
 export function fail(status, code) {
   throw Object.assign(new Error(code), { status, code })
@@ -33,6 +36,19 @@ export async function initNotify(db) {
       open_code TEXT NOT NULL, unknown_delivery INTEGER NOT NULL DEFAULT 0,
       lease TEXT, lease_until BIGINT, stop_retry INTEGER NOT NULL DEFAULT 0, UNIQUE(subscription_id,request_id)
     );
+    ALTER TABLE notify_reminders
+      ALTER COLUMN request_id DROP NOT NULL,
+      ADD COLUMN IF NOT EXISTS debug_source_id TEXT REFERENCES notify_reminders(id),
+      ADD COLUMN IF NOT EXISTS debug_request_id UUID CHECK (
+        (debug_request_id IS NULL AND debug_source_id IS NULL AND request_id IS NOT NULL) OR
+        (debug_request_id IS NOT NULL AND debug_source_id IS NOT NULL AND request_id IS NULL AND stop_retry IN (1,${adminSendOnce}))
+      );
+    CREATE UNIQUE INDEX IF NOT EXISTS notify_debug_request ON notify_reminders(debug_request_id)
+      WHERE debug_request_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS notify_admin_pending ON notify_reminders(send_at,id)
+      WHERE debug_source_id IS NULL AND status IN ('queued','sending');
+    CREATE INDEX IF NOT EXISTS notify_admin_debug ON notify_reminders(created_at,id)
+      WHERE debug_source_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS notify_due ON notify_reminders(status,next_at);
     CREATE INDEX IF NOT EXISTS notify_lease ON notify_reminders(status,lease_until);
     CREATE INDEX IF NOT EXISTS notify_log ON notify_reminders(app_id,created_at DESC);
@@ -61,7 +77,7 @@ export async function deliveries(db, ownerId) {
   const { rows } = await db.query(`
     SELECT r.id,r.app_id AS "appId",a.name AS "appName",r.status,r.send_at,r.attempts
     FROM notify_reminders r JOIN apps a ON a.id=r.app_id
-    WHERE a.owner_id=$1 ORDER BY r.created_at DESC,r.id DESC LIMIT 100
+    WHERE a.owner_id=$1 AND r.debug_source_id IS NULL ORDER BY r.created_at DESC,r.id DESC LIMIT 100
   `, [ownerId])
   return rows.map(({ send_at, ...row }) => ({ ...row, sendAt: new Date(Number(send_at)).toISOString() }))
 }
@@ -122,7 +138,7 @@ function canonicalParameters(input = {}) {
   return json
 }
 
-function messageContent(value) {
+export function messageContent(value) {
   if (typeof value !== 'string' || !value.trim() || [...value].length > 256 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) {
     fail(400, 'invalid_content')
   }
@@ -236,7 +252,7 @@ async function changeReminder(ctx, app, id, action) {
   const row = await withTransaction(db, async client => {
     const sub = await authenticated(client, ctx.req, app)
     const { rows: [row] } = await client.query(
-      'SELECT * FROM notify_reminders WHERE id=$1 AND subscription_id=$2 AND app_id=$3 FOR UPDATE', [id, sub.id, app.id])
+      'SELECT * FROM notify_reminders WHERE id=$1 AND subscription_id=$2 AND app_id=$3 AND debug_source_id IS NULL FOR UPDATE', [id, sub.id, app.id])
     if (!row) fail(404, 'reminder_not_found')
     const status = action === 'cancel' ? 'cancelled' : 'opened'
     if (action === 'opened') {
@@ -293,7 +309,7 @@ async function recoverExpired(db, now) {
       SELECT r.id, (r.stop_retry=1 OR s.token_hash IS NULL) AS revoked
       FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id
       WHERE r.status='sending' AND r.lease_until<=$1
-        AND (r.attempts>=$2 OR r.stop_retry=1 OR s.token_hash IS NULL)
+        AND (r.debug_source_id IS NOT NULL OR r.attempts>=$2 OR r.stop_retry=1 OR s.token_hash IS NULL)
       FOR UPDATE OF r SKIP LOCKED
     )
     UPDATE notify_reminders r SET status=CASE WHEN expired.revoked THEN 'cancelled' ELSE 'uncertain' END,
@@ -310,8 +326,9 @@ async function claim(db) {
       FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
       JOIN apps a ON a.id=r.app_id
       WHERE ((r.status='queued' AND r.next_at<=$1)
-        OR (r.status='sending' AND r.lease_until<=$1 AND r.attempts<$2))
-        AND s.token_hash IS NOT NULL AND r.stop_retry=0
+        OR (r.status='sending' AND r.debug_source_id IS NULL AND r.lease_until<=$1 AND r.attempts<$2))
+        AND s.token_hash IS NOT NULL
+        AND (r.stop_retry=0 OR (r.stop_retry=${adminSendOnce} AND r.debug_source_id IS NOT NULL AND r.status='queued'))
       ORDER BY r.next_at,r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
     )
     UPDATE notify_reminders r SET status='sending',attempts=r.attempts+1,lease=$3,lease_until=$4,
@@ -340,7 +357,7 @@ export async function tick(ctx) {
       const params = row.route ? { ...JSON.parse(row.parameters), reminderId: row.id, openCode: row.open_code } : {}
       await provider.send(row.app, row.account_id, row.id, row.content, row.route, params)
     } catch (error) {
-      const retry = error?.retryable !== false && row.attempts < maxAttempts
+      const retry = row.debug_source_id === null && error?.retryable !== false && row.attempts < maxAttempts
       const unknown = row.unknown_delivery === 1 || error?.deliveryUnknown !== false
       const finalStatus = unknown ? 'uncertain' : 'failed'
       const status = retry ? 'queued' : finalStatus

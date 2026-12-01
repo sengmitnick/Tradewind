@@ -204,7 +204,7 @@ async function listReminders(ctx) {
       s.account_id AS "accountId",r.content,r.status,r.created_at,r.send_at
     FROM apps a JOIN notify_reminders r ON r.app_id=a.id
     JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
-    WHERE a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
+    WHERE r.debug_source_id IS NULL AND a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
       AND ($3::text IS NULL OR s.account_id=$3)
       AND ($4::bigint IS NULL OR (r.created_at,r.id)<($4::bigint,$5::text))
     ORDER BY r.created_at DESC,r.id DESC LIMIT $6`,

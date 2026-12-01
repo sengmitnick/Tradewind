@@ -1,13 +1,14 @@
 import http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createPool, requireDatabaseUrl, withTransaction } from './database.mjs'
 import { initConsole, handleConsole } from './console.mjs'
 import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { demoProvider, handleDemo } from './demo.mjs'
+import { listAdminQueue, enqueueAdminDebug } from './admin-queue.mjs'
 import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
 
 const root = dirname(fileURLToPath(import.meta.url))
@@ -30,7 +31,7 @@ export function readConfig(env = process.env, demo = false) {
   return {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
-    databaseUrl, plugin: !demo,
+    databaseUrl, plugin: !demo, adminToken: env.ADMIN_TOKEN?.trim() || '',
     monthlyQuota: 1000, maxApps: 3,
   }
 }
@@ -56,12 +57,38 @@ async function readJSON(req) {
 
 const files = new Map([
   ['/', ['public/index.html', 'text/html']],
+  ['/admin', ['public/admin.html', 'text/html']],
+  ['/admin/', ['public/admin.html', 'text/html']],
+  ['/admin.js', ['public/admin.js', 'text/javascript']],
+  ['/admin.css', ['public/admin.css', 'text/css']],
   ['/app.js', ['public/app.js', 'text/javascript']],
   ['/style.css', ['public/style.css', 'text/css']],
   ['/sdk/notify.js', ['sdk/notify.js', 'text/javascript']],
   ['/demo', ['public/demo.html', 'text/html']],
   ['/demo.js', ['public/demo.js', 'text/javascript']],
 ])
+
+async function handleAdmin(ctx) {
+  const { config, req, url } = ctx
+  if (!config.adminToken) throw httpError(404, 'not_found')
+  const bearer = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')
+  const digest = token => createHash('sha256').update(token).digest()
+  if (!bearer || !timingSafeEqual(digest(bearer[1]), digest(config.adminToken))) {
+    throw httpError(401, 'admin_unauthorized')
+  }
+  if (req.headers.origin !== undefined && req.headers.origin !== config.origin) {
+    throw httpError(403, 'forbidden_origin')
+  }
+  if (url.pathname === '/api/admin/queue') {
+    if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
+    return ctx.json(200, await listAdminQueue(ctx))
+  }
+  const match = /^\/api\/admin\/queue\/([a-zA-Z0-9_-]+)\/debug$/.exec(url.pathname)
+  if (!match) throw httpError(404, 'not_found')
+  if (req.method !== 'POST') throw httpError(405, 'method_not_allowed')
+  const { created, reminder } = await enqueueAdminDebug(ctx, match[1])
+  return ctx.json(created ? 201 : 200, reminder)
+}
 
 export async function initializeStore(client, demo, vault) {
   // Serialize first startup across rolling deployments sharing the same schema.
@@ -127,6 +154,11 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         catch { return json(503, { ok: false }) }
         return json(200, { ok: true })
       }
+      if (url.pathname.startsWith('/api/admin/')) {
+        await handleAdmin(ctx)
+        return
+      }
+      if (!config.adminToken && url.pathname.startsWith('/admin')) throw httpError(404, 'not_found')
       if (await handleLingzhu(ctx) || await handleConsole(ctx) || await handleNotify(ctx) || await handleDemo(ctx)) return
       if (config.plugin && req.method === 'GET' &&
           ['/plugins/lingzhu/ai_plugin.json', '/plugins/lingzhu/openapi.yaml'].includes(url.pathname)) {
