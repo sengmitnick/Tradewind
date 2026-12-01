@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { withTransaction } from './database.mjs'
-import { enqueueReminder, fail, rateLimit, readObject, validated, verifyAccount } from './notify.mjs'
+import { enqueueReminder, fail, normalizeLingzhuAccountId, rateLimit, readObject, validated, verifyAccount } from './notify.mjs'
 
 const minute = 60_000
 const ticketLifetime = 10 * minute
@@ -128,7 +128,8 @@ function checkRequestId(key, agentId, value) {
 async function scheduleWithRequestId(ctx, agentId, data) {
   checkRequestId(ctx.config.key, agentId, data.requestId)
   const sk = validated(data.developerSk, 4096)
-  const account = validated(data.accountId)
+  const account = normalizeLingzhuAccountId(data.accountId)
+  const accountIds = [account, JSON.stringify(account)]
   await limitPluginWrites(ctx)
   const ownerId = 'lingzhu_' + keyFor(ctx.config.key, 'owner', sk)
   const appId = 'app_' + keyFor(ctx.config.key, 'app', ownerId, agentId)
@@ -143,14 +144,18 @@ async function scheduleWithRequestId(ctx, agentId, data) {
     const { rows: [prior] } = await client.query(`
       SELECT s.account_id FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id
       WHERE r.app_id=$1 AND r.request_id=$2 LIMIT 1`, [appId, data.requestId])
-    if (prior && prior.account_id !== account) fail(409, 'idempotency_conflict')
-
-    await client.query(`
-      INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES ($1,$2,$3,$4)
-      ON CONFLICT(app_id,account_id) DO NOTHING`, [randomUUID(), appId, account, randomBytes(32).toString('hex')])
-    const { rows: [sub] } = await client.query(`
-      SELECT id,token_hash FROM notify_subscriptions WHERE app_id=$1 AND account_id=$2 FOR UPDATE`, [appId, account])
-    if (!sub?.token_hash) fail(403, 'subscription_revoked')
+    if (prior && !accountIds.includes(prior.account_id)) fail(409, 'idempotency_conflict')
+    if (!prior) {
+      await client.query(`
+        INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES ($1,$2,$3,$4)
+        ON CONFLICT(app_id,account_id) DO NOTHING`, [randomUUID(), appId, account, randomBytes(32).toString('hex')])
+    }
+    const { rows: subscriptions } = await client.query(`
+      SELECT id,account_id,token_hash FROM notify_subscriptions
+      WHERE app_id=$1 AND account_id=ANY($2::text[]) ORDER BY id FOR UPDATE`, [appId, accountIds])
+    // The original subscription owns the idempotency key, including on legacy retries.
+    const sub = subscriptions.find(row => row.account_id === (prior?.account_id ?? account))
+    if (!sub || subscriptions.some(row => !row.token_hash)) fail(403, 'subscription_revoked')
     return sub
   })
   ctx.json(200, { ...reminder, requestId: data.requestId })
@@ -176,7 +181,9 @@ async function listReminders(ctx) {
   }
   if ([...params.keys()].some(name => /^(?:developerSk|x-developer-sk)$/i.test(name))) fail(400, 'credential_in_query')
   const agentId = validated(params.get('agentId'), 128)
-  const accountId = params.has('accountId') ? validated(params.get('accountId')) : null
+  const accountId = params.get('accountId')
+  const canonical = accountId === null ? null : normalizeLingzhuAccountId(accountId)
+  const accountIds = canonical === null ? null : [canonical, JSON.stringify(canonical)]
   const limitText = params.get('limit') ?? '50'
   if (!/^(?:[1-9]\d?|100)$/.test(limitText)) fail(400, 'invalid_limit')
   const limit = Number(limitText)
@@ -201,14 +208,16 @@ async function listReminders(ctx) {
     timingSafeEqual(credentialHash, createHash('sha256').update(ctx.open(cipher)).digest()))
   // Recheck the ciphertext in the read itself so a rotated console SK loses access.
   const { rows } = await ctx.db.query(`SELECT r.id,r.request_id AS "requestId",a.agent_id AS "agentId",
-      s.account_id AS "accountId",r.content,r.status,r.created_at,r.send_at
+      s.account_id AS "accountId",a.owner_id=$7 AND starts_with(r.request_id,'tw2.') AS plugin_v2,
+      r.content,r.status,r.created_at,r.send_at
     FROM apps a JOIN notify_reminders r ON r.app_id=a.id
     JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
     WHERE r.debug_source_id IS NULL AND a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
-      AND ($3::text IS NULL OR s.account_id=$3)
+      AND ($3::text IS NULL OR s.account_id=$3 OR
+        (a.owner_id=$7 AND starts_with(r.request_id,'tw2.') AND s.account_id=ANY($8::text[])))
       AND ($4::bigint IS NULL OR (r.created_at,r.id)<($4::bigint,$5::text))
     ORDER BY r.created_at DESC,r.id DESC LIMIT $6`,
-  [agentId, ciphers, accountId, ...before, limit + 1])
+  [agentId, ciphers, accountId, ...before, limit + 1, ownerId, accountIds])
   let nextCursor = ''
   if (rows.length > limit) {
     rows.pop()
@@ -216,9 +225,13 @@ async function listReminders(ctx) {
     const position = Buffer.from(JSON.stringify([last.created_at, last.id])).toString('base64url')
     nextCursor = position + '.' + sign(position)
   }
-  const items = rows.map(({ created_at, send_at, ...item }) => ({
-    ...item, createdAt: new Date(Number(created_at)).toISOString(), sendAt: new Date(Number(send_at)).toISOString(),
-  }))
+  const items = rows.map(({ created_at, send_at, plugin_v2, ...item }) => {
+    if (plugin_v2 && item.accountId.startsWith('"')) {
+      // Keep malformed historical values inspectable when listing the whole agent.
+      try { item.accountId = normalizeLingzhuAccountId(item.accountId) } catch {}
+    }
+    return { ...item, createdAt: new Date(Number(created_at)).toISOString(), sendAt: new Date(Number(send_at)).toISOString() }
+  })
   ctx.json(200, { items, nextCursor })
 }
 

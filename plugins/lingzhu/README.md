@@ -13,9 +13,12 @@
 1. 在灵珠资源库新建或编辑云侧插件「信风推送」，服务地址填 `https://tradewind.sengclaw.com`。在导入编辑器左栏粘贴 [ai_plugin.json](ai_plugin.json)，右栏粘贴 [openapi.yaml](openapi.yaml)，然后保存。自行部署时，从自己的服务下载 `/plugins/lingzhu/ai_plugin.json` 和 `/plugins/lingzhu/openapi.yaml`，YAML 中的域名随 `PUBLIC_ORIGIN` 生成。
 2. 打开 **prepareReminder → 试运行**，填写 AIUI 智能体的 `agentId` 后运行。复制结果中的 `requestId`。只试这一步就可以取得编号，收件人和开发者 SK 均可留到预约时再配置。
 3. 打开 **scheduleReminder → 试运行**，粘贴前一步的 `requestId`，填写同一 `agentId`、该开发者的 `developerSk`、自己的 Rokid `accountId` 和一条提醒文案。使用当前账号的 `getProfile().accountId` 即可，`code` 为空也可预约。关闭「保存调试结果为工具使用示例」，再运行。返回 `queued` 表示已入队，眼镜收到通知后才完成真机投递验证。
+
 4. 预约未来的提醒时，`sendAt` 填带时区的 ISO 8601 时间。省略该字段即可立即投递。需要点开通知跳转页面时，再填写 `route` 和可选的页面 `parameters`。
 
 5. 打开 **listReminders → 试运行**。将同一开发者的 SK 填入请求头 `developerSk`，查询参数填写同一组 `agentId` 和 `accountId`。关闭「保存调试结果为工具使用示例」后运行，在 `items` 中用 `requestId` 找到上一步预约的提醒。
+
+工作流可直接引用 `get_account_info.accountId`。预约和查询工具都支持原始账号 ID，也兼容灵珠多包一层 JSON 双引号的字符串，并保留 ID 的大小写。空账号、引号残缺或重复包裹会返回 `400 invalid_account_id`。同一预约用两种写法重试时复用原通知 ID。
 
 插件级鉴权选「无」。预约和查询节点都将 `developerSk` 绑定到同一个私有密钥变量。预约通过 JSON 请求体传递，查询通过 HTTP 请求头传递。对外分发的工作流模板将密钥值留空，由使用者填自己的 SK。
 

@@ -32,7 +32,16 @@ async function setup(t, quota = 1000) {
       json(code, value) { response = { code, ...value } } }), true)
     return response
   }
-  return { checked, config, db, post, sent, tick: () => tick({ db, provider }) }
+  async function list(params) {
+    let response
+    const url = new URL('/v2/lingzhu/reminders', 'https://localhost')
+    url.search = new URLSearchParams({ agentId: 'alpha', ...params })
+    assert.equal(await handleLingzhu({ db, config, open: vault.open, url,
+      req: { method: 'GET', headersDistinct: { developersk: ['alpha-sk'] } },
+      json(code, value) { response = { code, ...value } } }), true)
+    return response
+  }
+  return { checked, config, db, post, list, sent, tick: () => tick({ db, provider }) }
 }
 
 const proof = { developerSk: 'alpha-sk', agentId: 'alpha', accountId: 'self', code: 'self:code1', consent: true, operationId: 'todo-1' }
@@ -174,7 +183,7 @@ test('v2 uses a developer credential at delivery and schedules the same request 
   await assert.rejects(schedule({ agentId: 'beta' }), { code: 'invalid_request_id' })
   await assert.rejects(schedule({ content: '' }), { code: 'invalid_content' })
   assert.equal((await db.query('SELECT id FROM users')).rowCount, 0)
-  const responses = await Promise.all([schedule(), schedule({ sendAt: '' }), schedule()])
+  const responses = await Promise.all([schedule({ accountId: JSON.stringify(data.accountId) }), schedule({ sendAt: '' }), schedule()])
   assert.equal(new Set(responses.map(r => r.id)).size, 1)
   assert.equal(responses[0].status, 'queued')
   await assert.rejects(schedule({ accountId: 'other-user' }), { code: 'idempotency_conflict' })
@@ -192,4 +201,63 @@ test('v2 uses a developer credential at delivery and schedules the same request 
   assert.equal((await db.query("SELECT id FROM notify_subscriptions WHERE account_id='unused'")).rowCount, 0)
   await db.query("UPDATE notify_subscriptions SET token_hash=NULL WHERE account_id='wearer'")
   await assert.rejects(schedule({ requestId: fresh.requestId }), { code: 'subscription_revoked' })
+})
+
+test('v2 rejects malformed account IDs before creating subscriptions or charging quota', async t => {
+  const { db, post, list } = await setup(t)
+  const agentId = 'alpha'
+  const { requestId } = await post('prepare', { agentId }, 'v2')
+  const invalid = ['', '""', '"broken', 'broken"', JSON.stringify(JSON.stringify('wearer')), 'one\ntwo']
+  for (const accountId of invalid) {
+    await assert.rejects(post('schedule', { agentId, developerSk: 'alpha-sk', requestId, accountId, content: 'test' }, 'v2'),
+      { status: 400, code: 'invalid_account_id' })
+    await assert.rejects(list({ accountId }), { status: 400, code: 'invalid_account_id' })
+  }
+  assert.equal((await db.query('SELECT 1 FROM notify_subscriptions')).rowCount, 0)
+  assert.equal((await db.query('SELECT 1 FROM notify_quota')).rowCount, 0)
+})
+
+test('v2 reuses historical reminder IDs and queries both recipient encodings without duplicate deliveries', async t => {
+  const { db, post, list, tick, sent } = await setup(t)
+  const agentId = 'alpha'
+  const accountId = 'Wearer-abc123'
+  const quoted = JSON.stringify(accountId)
+  const { requestId } = await post('prepare', { agentId }, 'v2')
+  const data = { developerSk: 'alpha-sk', agentId, accountId, content: 'test', requestId }
+  const schedule = (changes = {}) => post('schedule', { ...data, ...changes }, 'v2')
+  const old = await schedule()
+  // Reproduce the pre-fix subscription exactly as it remains in production.
+  await db.query('UPDATE notify_subscriptions SET account_id=$1 WHERE account_id=$2', [quoted, accountId])
+  assert.equal(await tick(), 1)
+  assert.deepEqual(sent, [{ agent: agentId, account: accountId, id: old.id, content: data.content }])
+  const freshId = (await post('prepare', { agentId }, 'v2')).requestId
+  const fresh = await schedule({ requestId: freshId, accountId: quoted })
+  const { rows: [stored] } = await db.query(`SELECT s.account_id FROM notify_reminders r
+    JOIN notify_subscriptions s ON s.id=r.subscription_id WHERE r.id=$1`, [fresh.id])
+  assert.equal(stored.account_id, accountId)
+
+  for (const encoding of [accountId, quoted]) {
+    const replay = await schedule({ accountId: encoding })
+    assert.equal(replay.id, old.id)
+    assert.equal(replay.status, 'sent')
+    const first = await list({ accountId: encoding, limit: '1' })
+    assert.equal(first.items.length, 1)
+    assert.ok(first.nextCursor)
+    const second = await list({ accountId: encoding, limit: '1', cursor: first.nextCursor })
+    assert.equal(second.nextCursor, '')
+    assert.deepEqual([...first.items, ...second.items].map(item => item.id).sort(), [old.id, fresh.id].sort())
+    const otherEncoding = encoding === quoted ? accountId : quoted
+    await assert.rejects(list({ accountId: otherEncoding, cursor: first.nextCursor }), { code: 'invalid_cursor' })
+  }
+  await assert.rejects(schedule({ accountId: 'another-user' }), { code: 'idempotency_conflict' })
+  await assert.rejects(schedule({ content: 'different text' }), { code: 'idempotency_conflict' })
+  assert.equal((await db.query('SELECT used FROM notify_quota')).rows[0].used, 2)
+  assert.equal(await tick(), 1)
+  assert.deepEqual(sent.map(({ account, id }) => [account, id]), [[accountId, old.id], [accountId, fresh.id]])
+  assert.equal(await tick(), 0)
+
+  const third = (await post('prepare', { agentId }, 'v2')).requestId
+  await db.query('UPDATE notify_subscriptions SET token_hash=NULL WHERE account_id=$1', [quoted])
+  await assert.rejects(schedule({ requestId: third }), { code: 'subscription_revoked' })
+  assert.equal((await db.query('SELECT 1 FROM notify_reminders')).rowCount, 2)
 })

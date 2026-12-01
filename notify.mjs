@@ -110,6 +110,20 @@ export function validated(value, max = 256) {
   return value
 }
 
+export function normalizeLingzhuAccountId(value) {
+  let accountId = value
+  if (typeof value === 'string' && value.startsWith('"')) {
+    try { accountId = JSON.parse(value) } catch { accountId = null }
+  }
+  if (typeof accountId !== 'string' || !accountId.trim() || accountId.trim() !== accountId ||
+      accountId.length > 256 || /["\u0000-\u001f\u007f]/.test(accountId)) {
+    throw Object.assign(new Error('Invalid Lingzhu account ID'), {
+      status: 400, code: 'invalid_account_id', retryable: false, deliveryUnknown: false,
+    })
+  }
+  return accountId
+}
+
 function pageRoute(value) {
   if (typeof value !== 'string' || value.length > 180 || !/^pages\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(value)) {
     fail(400, 'invalid_route')
@@ -322,9 +336,11 @@ async function claim(db) {
   const now = Date.now()
   const { rows } = await db.query(`
     WITH due AS (
-      SELECT r.id,s.account_id,row_to_json(a) AS app
+      SELECT r.id,s.account_id,row_to_json(a) AS app,
+        starts_with(a.owner_id,'lingzhu_') AND starts_with(COALESCE(r.request_id,source.request_id),'tw2.') AS plugin_v2
       FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
       JOIN apps a ON a.id=r.app_id
+      LEFT JOIN notify_reminders source ON source.id=r.debug_source_id
       WHERE ((r.status='queued' AND r.next_at<=$1)
         OR (r.status='sending' AND r.debug_source_id IS NULL AND r.lease_until<=$1 AND r.attempts<$2))
         AND s.token_hash IS NOT NULL
@@ -333,7 +349,7 @@ async function claim(db) {
     )
     UPDATE notify_reminders r SET status='sending',attempts=r.attempts+1,lease=$3,lease_until=$4,
       unknown_delivery=CASE WHEN r.status='sending' THEN 1 ELSE r.unknown_delivery END
-    FROM due WHERE r.id=due.id RETURNING r.*,due.account_id,due.app
+    FROM due WHERE r.id=due.id RETURNING r.*,due.account_id,due.app,due.plugin_v2
   `, [now, maxAttempts, randomUUID(), now + leaseDuration])
   return rows[0]
 }
@@ -355,7 +371,9 @@ export async function tick(ctx) {
     count++
     try {
       const params = row.route ? { ...JSON.parse(row.parameters), reminderId: row.id, openCode: row.open_code } : {}
-      await provider.send(row.app, row.account_id, row.id, row.content, row.route, params)
+      // Existing plugin subscriptions can contain a JSON-encoded account ID.
+      const accountId = row.plugin_v2 ? normalizeLingzhuAccountId(row.account_id) : row.account_id
+      await provider.send(row.app, accountId, row.id, row.content, row.route, params)
     } catch (error) {
       const retry = row.debug_source_id === null && error?.retryable !== false && row.attempts < maxAttempts
       const unknown = row.unknown_delivery === 1 || error?.deliveryUnknown !== false
