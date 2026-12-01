@@ -4,7 +4,7 @@
 
 ## 周末分享 · 信风待办
 
-[灵珠插件及工作流配置](plugins/lingzhu/) · [信风待办 AIUI 示例](examples/tradewind-todo/)
+[灵珠插件及工作流配置](plugins/lingzhu/) · [信风待办 AIUI 示例](https://github.com/sengmitnick/tradewind-todo)
 
 分享时直接使用灵珠插件。开发者在自己的灵珠工作流里配置智能体 ID，将所属开发者的 Rokid SK 绑定到准备提醒节点。信风首次验证成功后自动接入，无需注册插件用户或微信登录。体验者在眼镜上同意提醒后，应用从当前 Rokid 账号取得投递所需的信息。两步分别校验收件人并生成 `requestId`、把本次文案和发送时间写入投递队列。同一条待办重试时使用同一个编号。
 

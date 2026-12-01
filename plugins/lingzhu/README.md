@@ -17,7 +17,7 @@
 
 ## 接到「信风待办」
 
-眼镜只需配置**承载工作流的外层灵珠智能体 ID**。插件两个节点中固定的 **AIUI 智能体 ID** 指向显示这条通知的应用。在 AIUI Studio 声明「Rokid 账号信息」权限并发布，用户在 Rokid AI App 勾选开发者的三方服务授权。待办确认后，应用通过 `getProfile()` 获取本人账号与校验码。[配套 AIUI 应用](../../examples/tradewind-todo/) · [Rokid 账号授权文档](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
+眼镜只需配置**承载工作流的外层灵珠智能体 ID**。插件两个节点中固定的 **AIUI 智能体 ID** 指向显示这条通知的应用。在 AIUI Studio 声明「Rokid 账号信息」权限并发布，用户在 Rokid AI App 勾选开发者的三方服务授权。待办确认后，应用通过 `getProfile()` 获取本人账号与校验码。[配套 AIUI 应用](https://github.com/sengmitnick/tradewind-todo) · [Rokid 账号授权文档](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
 
 应用对同一外层智能体调用两次 `invokeAgentApi`。每次的 `body.question` 是一个 JSON 字符串。工作流使用代码节点解析它，通过条件分支运行对应工具。将原始请求直接送入工作流，避免在对话模型中转述校验码、票据或改变通知时间。
 

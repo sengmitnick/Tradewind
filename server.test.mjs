@@ -5,7 +5,6 @@ import { randomBytes } from 'node:crypto'
 import { createService, readConfig } from './server.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { createNotifyClient } from './sdk/notify.js'
-import { submitTask } from './examples/tradewind-todo/src/lib/todo.js'
 
 test('HTTP workflow from developer login through a queued reminder, restart, open and unsubscribe', async t => {
   const { databaseUrl } = await createTestDatabase(t)
@@ -198,32 +197,21 @@ test('plugin-only HTTP deployment verifies a glasses account and delivers one re
     assert.ok(response.ok, JSON.stringify(data))
     return data
   }
-  let task = { operationId: 'todo-1', content: '稍后领取资料', sendAt: new Date().toISOString() }
-  let dropFirst = true
-  const fromGlasses = () => submitTask({
-    task, account: { accountId: 'wearer', code: 'one-time-proof' }, save: saved => { task = saved },
-    invoke: async (tool, input) => {
-      assert.equal(input.developerSk, undefined)
-      assert.equal(input.agentId, undefined)
-      // These constants belong to the developer's private Lingzhu nodes.
-      const params = { ...input, agentId: 'demo-agent' }
-      if (tool === 'prepare') params.developerSk = 'stage-test-sk'
-      const reply = await invoke(tool, params)
-      if (tool === 'schedule' && dropFirst) {
-        dropFirst = false
-        throw Error('dropped workflow response')
-      }
-      return reply
-    },
+  const agentId = 'demo-agent'
+  const { ticket, requestId } = await invoke('prepare', {
+    agentId, developerSk: 'stage-test-sk', operationId: 'todo-1',
+    accountId: 'wearer', code: 'one-time-proof', consent: true,
   })
-  await assert.rejects(fromGlasses(), /dropped workflow response/)
-  const originalId = task.requestId
-  assert.ok(originalId)
-  await fromGlasses()
-  assert.equal(task.requestId, originalId)
-  assert.ok(task.reminderId)
+  assert.ok(ticket && requestId)
+  const reminder = { agentId, ticket, content: '稍后领取资料', sendAt: new Date().toISOString() }
+  const first = await invoke('schedule', reminder)
+  const replay = await invoke('schedule', reminder)
+  assert.ok(first.id)
+  assert.equal(first.requestId, requestId)
+  assert.equal(replay.id, first.id)
+  assert.equal(replay.requestId, requestId)
   assert.equal(await service.tick(), 1)
   assert.equal(sent.length, 1)
   assert.equal(sent[0].account_id, 'wearer')
-  assert.deepEqual(sent[0].message, { agent_id: 'demo-agent', content: task.content })
+  assert.deepEqual(sent[0].message, { agent_id: agentId, content: reminder.content })
 })
