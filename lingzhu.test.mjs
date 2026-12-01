@@ -24,11 +24,11 @@ async function setup(t, quota = 1000) {
     },
     async send(app, account, id, content) { sent.push({ agent: app.agent_id, account, id, content }) },
   }
-  async function post(action, input) {
+  async function post(action, input, version = 'v1') {
     let response
     assert.equal(await handleLingzhu({ db, config, provider, seal: vault.seal,
       req: { method: 'POST', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
-      url: new URL('/v1/lingzhu/' + action, 'https://localhost'), body: async () => input,
+      url: new URL('/' + version + '/lingzhu/' + action, 'https://localhost'), body: async () => input,
       json(code, value) { response = { code, ...value } } }), true)
     return response
   }
@@ -145,4 +145,51 @@ test('concurrent self-service registrations respect the per-credential app cap w
   assert.equal(replay.requestId, fresh.requestId)
   assert.equal((await post('prepare', { ...proof, agentId: 'fourth', developerSk: 'beta-sk', code: 'self:other-sk' })).code, 200)
   assert.equal((await db.query('SELECT * FROM apps')).rowCount, 4)
+})
+
+test('v2 issues a request ID before knowing the recipient or developer, with no registration or quota use', async t => {
+  const { checked, db, post } = await setup(t)
+  const getId = body => post('prepare', body, 'v2')
+  const task = { agentId: 'agent-a', operationId: 'local-task' }
+  const issued = await getId(task)
+  assert.deepEqual(Object.keys(issued).sort(), ['code', 'requestId']) // code is the HTTP status added by the test harness
+  assert.equal(issued.code, 200)
+  assert.deepEqual(await getId({ ...task, consent: false }), issued)
+  assert.notEqual((await getId({ ...task, agentId: 'agent-b' })).requestId, issued.requestId)
+  assert.notEqual((await getId({ agentId: 'agent-a' })).requestId, (await getId({ agentId: 'agent-a' })).requestId)
+  assert.notEqual((await getId({ agentId: 'agent-a', operationId: '' })).requestId, (await getId({ agentId: 'agent-a', operationId: '' })).requestId)
+  assert.deepEqual(checked, [])
+  for (const table of ['users', 'apps', 'notify_limits', 'lingzhu_tickets', 'notify_subscriptions', 'notify_reminders', 'notify_quota']) {
+    assert.equal((await db.query('SELECT 1 FROM ' + table)).rowCount, 0)
+  }
+})
+
+test('v2 uses a developer credential at delivery and schedules the same request exactly once', async t => {
+  const { checked, db, post, sent, tick } = await setup(t, 1)
+  const { requestId } = await post('prepare', { agentId: 'alpha', operationId: 'todo-2' }, 'v2')
+  const data = { developerSk: 'alpha-sk', agentId: 'alpha', accountId: 'wearer', requestId, content: '休息一下' }
+  const schedule = (changes = {}) => post('schedule', { ...data, ...changes }, 'v2')
+  await assert.rejects(schedule({ developerSk: undefined }), { code: 'invalid_input' })
+  await assert.rejects(schedule({ requestId: undefined }), { code: 'request_id_required' })
+  await assert.rejects(schedule({ agentId: 'beta' }), { code: 'invalid_request_id' })
+  await assert.rejects(schedule({ content: '' }), { code: 'invalid_content' })
+  assert.equal((await db.query('SELECT id FROM users')).rowCount, 0)
+  const responses = await Promise.all([schedule(), schedule({ sendAt: '' }), schedule()])
+  assert.equal(new Set(responses.map(r => r.id)).size, 1)
+  assert.equal(responses[0].status, 'queued')
+  await assert.rejects(schedule({ accountId: 'other-user' }), { code: 'idempotency_conflict' })
+  await assert.rejects(schedule({ content: 'other' }), { code: 'idempotency_conflict' })
+  await assert.rejects(schedule({ route: 'pages/index' }), { code: 'idempotency_conflict' })
+  const other = await schedule({ developerSk: 'beta-sk', accountId: 'other-user', route: 'pages/index', parameters: { task: 5 } })
+  assert.notEqual(other.id, responses[0].id)
+  assert.deepEqual(checked, [])
+  assert.equal(await tick(), 2)
+  assert.deepEqual(sent.map(x => x.account).sort(), ['other-user', 'wearer'])
+  const { rows: quotas } = await db.query('SELECT used FROM notify_quota')
+  assert.deepEqual(quotas.map(q => q.used), [1, 1])
+  const fresh = await post('prepare', { agentId: 'alpha' }, 'v2')
+  await assert.rejects(schedule({ requestId: fresh.requestId, accountId: 'unused' }), { code: 'monthly_quota_exceeded' })
+  assert.equal((await db.query("SELECT id FROM notify_subscriptions WHERE account_id='unused'")).rowCount, 0)
+  await db.query("UPDATE notify_subscriptions SET token_hash=NULL WHERE account_id='wearer'")
+  await assert.rejects(schedule({ requestId: fresh.requestId }), { code: 'subscription_revoked' })
 })

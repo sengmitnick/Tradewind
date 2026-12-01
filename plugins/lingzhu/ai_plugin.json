@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "name_for_model": "tradewind_push",
   "name_for_human": "信风推送",
-  "description_for_model": "用户在应用内确认提醒后，通过 prepareReminder 校验本次收件人，再通过 scheduleReminder 提交即时或定时通知。接收人凭据来自眼镜端账号接口，工作流传递票据，插件生成 requestId。",
+  "description_for_model": "先调用 prepareReminder 领取 requestId。用户确认提醒后，再由开发者配置的工作流调用 scheduleReminder，向当前 Rokid 账号发送即时或定时通知。同一条提醒重试时复用原 requestId 和发送内容。",
   "description_for_human": "为 Rokid 眼镜上的用户创建即时或定时提醒。应用提供内容和时间，信风推送负责定时投递。",
   "auth": {
     "type": "none",

@@ -162,18 +162,15 @@ test('real provider adapter uses each registered agent and verifies Rokid busine
   }
 })
 
-test('plugin-only HTTP deployment verifies a glasses account and delivers one reminder on replay', async t => {
+test('plugin-only HTTP deployment issues a request ID before confirmation and delivers one reminder on replay', async t => {
   const { databaseUrl } = await createTestDatabase(t)
   const env = { PUBLIC_ORIGIN: 'https://stage.example.invalid', DATABASE_URL: databaseUrl,
     CREDENTIAL_KEY: randomBytes(32).toString('base64') }
   const sent = []
   const service = await createService(readConfig(env), { worker: false, fetchImpl: async (url, init) => {
     const body = JSON.parse(init.body)
-    if (url.endsWith('/checkAccountCode')) {
-      assert.deepEqual(body, { accountId: 'wearer', code: 'one-time-proof', developerSk: 'stage-test-sk' })
-      return Response.json({ code: 1, data: { checkResult: true } })
-    }
     assert.ok(url.endsWith('/metis/callback/message'))
+    assert.equal(init.headers.Authorization, 'Bearer stage-test-sk')
     sent.push(body)
     return Response.json({ code: 1, data: { success: true } })
   } })
@@ -188,10 +185,11 @@ test('plugin-only HTTP deployment verifies a glasses account and delivers one re
   const definition = await (await fetch(origin + '/plugins/lingzhu/openapi.yaml')).text()
   assert.ok(definition.split('\n').includes('  - url: ' + env.PUBLIC_ORIGIN))
   assert.match(definition, /developerSk:\n\s+type: string\b/)
+  assert.doesNotMatch(definition, /^\s+(?:consent|code|ticket):/m)
   assert.doesNotMatch(definition, /^\s*format:\s*(?:password|date-time)\b/m)
   assert.equal(manifest.auth.type, 'none')
   async function invoke(tool, body) {
-    const response = await fetch(origin + '/v1/lingzhu/' + tool, {
+    const response = await fetch(origin + '/v2/lingzhu/' + tool, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
@@ -200,12 +198,13 @@ test('plugin-only HTTP deployment verifies a glasses account and delivers one re
     return data
   }
   const agentId = 'demo-agent'
-  const { ticket, requestId } = await invoke('prepare', {
-    agentId, developerSk: 'stage-test-sk', operationId: 'todo-1',
-    accountId: 'wearer', code: 'one-time-proof', consent: true,
-  })
-  assert.ok(ticket && requestId)
-  const reminder = { agentId, ticket, content: '稍后领取资料', sendAt: new Date().toISOString() }
+  const prepared = await invoke('prepare', { agentId, operationId: 'todo-1' })
+  assert.deepEqual(Object.keys(prepared), ['requestId'])
+  const { requestId } = prepared
+  assert.ok(requestId)
+  assert.equal(await service.tick(), 0)
+  const reminder = { agentId, developerSk: 'stage-test-sk', requestId, accountId: 'wearer',
+    content: '稍后领取资料', sendAt: new Date().toISOString() }
   const first = await invoke('schedule', reminder)
   const replay = await invoke('schedule', reminder)
   assert.ok(first.id)

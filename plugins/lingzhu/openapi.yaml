@@ -1,60 +1,44 @@
 openapi: 3.0.1
 info:
   title: 信风推送
-  version: '1.0.0'
+  version: '2.0.0'
   description: 为当前 Rokid 用户创建即时或定时通知。
 servers:
   - url: https://tradewind.sengclaw.com
 paths:
-  /v1/lingzhu/prepare:
+  /v2/lingzhu/prepare:
     post:
       operationId: prepareReminder
-      summary: 校验收件账号并取得本次提醒的票据
-      description: 每条待办单独准备。工作流传入眼镜端获取的真实账号和一次性校验码，接收插件生成的 requestId 和票据。
+      summary: 为一条提醒领取请求 ID
+      description: 可在用户确认前调用。此步只生成 requestId，供后续预约及重试使用。
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [agentId, developerSk, accountId, code, consent]
+              required: [agentId]
               properties:
                 agentId:
                   type: string
                   description: 通知来源，填写当前开发者已发布的 AIUI 智能体 ID。
                   maxLength: 128
-                developerSk:
-                  type: string
-                  description: 智能体所属开发者的 Rokid SK，在私有工作流的准备节点配置。
-                accountId:
-                  type: string
-                  description: 眼镜端 getProfile() 返回的当前 Rokid 账号 ID。
-                code:
-                  type: string
-                  description: 同一次 getProfile() 返回的短效账号校验码。
-                consent:
-                  type: boolean
-                  description: 用户在应用中确认接收本条提醒后传 true。
-                  enum: [true]
                 operationId:
                   type: string
                   maxLength: 128
-                  description: 应用保存的本次待办标识。跨会话重试时复用，即使重新获取校验码，也能获得原 requestId。
+                  description: 应用保存的本次待办唯一标识。同一智能体以同一个 operationId 重试可取回原 requestId。省略时每次领取新 ID。
       responses:
         '200':
-          description: 校验通过。票据有效期十分钟，用于提交这一条提醒。
+          description: 成功领取请求 ID。
           content:
             application/json:
               schema:
                 type: object
-                required: [ticket, requestId]
+                required: [requestId]
                 properties:
-                  ticket:
-                    type: string
-                    description: 当前账号和智能体的短效票据，传给 scheduleReminder。
                   requestId:
                     type: string
-                    description: 信风签发的请求键，供关联结果。
+                    description: 将此值原样传给 scheduleReminder。
         default:
           description: 调用失败，error 包含错误代码。
           content:
@@ -65,25 +49,31 @@ paths:
                 properties:
                   error:
                     type: string
-  /v1/lingzhu/schedule:
+  /v2/lingzhu/schedule:
     post:
       operationId: scheduleReminder
       summary: 创建或恢复一条提醒
-      description: 复用上一步的票据提交通知。响应丢失时原样重试，已创建的提醒会返回同一条记录。
+      description: 用户确认提醒后，使用上一步的 requestId 提交通知。响应丢失时原样重试，可取回已有提醒。
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [agentId, ticket, content]
+              required: [agentId, developerSk, requestId, accountId, content]
               properties:
                 agentId:
                   type: string
                   description: 与 prepareReminder 相同的 AIUI 智能体 ID。
-                ticket:
+                developerSk:
                   type: string
-                  description: prepareReminder 签发的票据。
+                  description: 智能体所属开发者的 Rokid SK，由开发者在私有工作流节点配置。
+                requestId:
+                  type: string
+                  description: prepareReminder 为本次提醒签发的请求 ID。重试时使用原值。
+                accountId:
+                  type: string
+                  description: 接收提醒的 Rokid 账号 ID，由应用或私有工作流绑定当前收件人。
                 content:
                   type: string
                   minLength: 1
@@ -91,7 +81,13 @@ paths:
                   description: 眼镜上显示的通知文案。
                 sendAt:
                   type: string
-                  description: ISO 8601 时间字符串，须包含时区，例如 2026-12-06T14:30:00+08:00。省略时立即入队，重试时沿用原值。
+                  description: 含时区的 ISO 8601 时间字符串，例如 2026-12-06T14:30:00+08:00。省略则立即投递。
+                route:
+                  type: string
+                  description: 点击通知时打开的 AIUI 页面路径，例如 pages/index/index。省略则显示纯文本通知。
+                parameters:
+                  type: object
+                  description: 传给跳转页面的参数，仅在设置 route 时使用。
       responses:
         '200':
           description: 提醒已入队，重复提交返回已有提醒。
@@ -112,7 +108,7 @@ paths:
                     description: 队列记录的发送时间，采用含时区的 ISO 8601 字符串。
                   requestId:
                     type: string
-                    description: prepareReminder 签发的请求键。
+                    description: prepareReminder 签发的请求 ID。
         default:
           description: 调用失败，error 包含错误代码。
           content:

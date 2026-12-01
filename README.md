@@ -6,7 +6,7 @@
 
 [灵珠插件及工作流配置](plugins/lingzhu/) · [信风待办 AIUI 示例](https://github.com/sengmitnick/tradewind-todo)
 
-分享时直接使用灵珠插件。开发者在自己的灵珠工作流里配置智能体 ID，将所属开发者的 Rokid SK 绑定到准备提醒节点。信风首次验证成功后自动接入，无需注册插件用户或微信登录。体验者在眼镜上同意提醒后，应用从当前 Rokid 账号取得投递所需的信息。两步分别校验收件人并生成 `requestId`、把本次文案和发送时间写入投递队列。同一条待办重试时使用同一个编号。
+灵珠插件无需微信登录。第一步用 AIUI 智能体 ID 领取 `requestId`，可以在用户确认前调用。用户在待办应用中确认提醒后，第二步才提交当前 Rokid 账号 ID、文案和发送时间。开发者将 Rokid SK 配置在自己的预约节点中。同一条待办重试时使用原 `requestId`。
 
 ## 启动
 
@@ -39,7 +39,7 @@ TEST_DATABASE_URL=postgresql://localhost/tradewind_test npm test
 
 ## AIUI 应用接入
 
-1. 在 AIUI Studio 声明「Rokid 账号信息」并填写用途、用户协议和隐私政策，发布权限配置。用户在 Rokid AI App 完成三方服务授权。[Rokid 账号授权说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/0-guide/account/authorization.md)
+1. AIUI Studio 的「Rokid 账号信息」仅在应用读取手机号时才需勾选。信风订阅使用当前账号 ID 和一次性校验码。
 2. 将 [sdk/notify.js](sdk/notify.js) 复制到智能体的 `lib` 目录。控制台也提供同一文件下载。
 3. 在应用内提供「开启提醒」和「关闭提醒」。用户点击开启时调用 `await notify.subscribe()`。SDK 通过 `getProfile()` 取得当前 Rokid 账号的 `accountId` 和一次性 `code`，随 `consent: true` 一次提交。平台用该应用登记的 SK 向 Rokid 校验，成功即返回 `subscriptionToken`。SDK 将令牌保存到该应用、该账号的本机存储，`subscribe()` 向调用者返回 `{ subscribed: true }`。订阅无需页面、确认通知或二次点击，也不占用通知额度。如果 Rokid 返回授权提示，应展示给用户。
 4. 在要发送提醒的业务动作中调用 `notify.remind()`，每条请求都传入本次的 `content`。只需提醒用户时发送纯文本；需要打开应用页面时再传 `route` 和所需业务参数。[Rokid 通知下发说明](https://github.com/yodaos-project/AIUI/blob/main/documentation/5-cloud/notifications.md)

@@ -305,7 +305,7 @@ function guideContent(app) {
   download.download = 'notify.js'
   const steps = el('ol', 'instructions')
   for (const text of [
-    '在 AIUI Studio 声明「Rokid 账号信息」权限，用户在 Rokid AI App 完成授权。将 SDK 放入应用 lib 目录。',
+    '将 SDK 放入应用 lib 目录。Studio 的「Rokid 账号信息」仅在应用读取手机号时才需勾选。',
     '用户主动开启通知时调用 notify.subscribe()。SDK 将 accountId、一次性账号校验码 code 和 consent: true 一同 POST 到 subscriptions。校验通过后，SDK 为当前账号保存订阅令牌，可直接创建第一条业务提醒。',
     '需要跳转时，将提醒的目标页面加入智能体 app.json，并在该页的 schema.data.properties 中声明 reminderId、openCode 两个可选字符串。',
     'SDK 发送纯文本可直接调用 notify.remind({ content })。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',

@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { withTransaction } from './database.mjs'
 import { enqueueReminder, fail, rateLimit, readObject, validated, verifyAccount } from './notify.mjs'
 
@@ -17,8 +17,32 @@ export async function initLingzhu(client, plugin) {
       subscription_id TEXT NOT NULL REFERENCES notify_subscriptions(id),
       token_hash TEXT NOT NULL, expires_at BIGINT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS lingzhu_tickets_expiry ON lingzhu_tickets(expires_at)
+    CREATE INDEX IF NOT EXISTS lingzhu_tickets_expiry ON lingzhu_tickets(expires_at);
+    CREATE INDEX IF NOT EXISTS lingzhu_reminder_request ON notify_reminders(app_id,request_id)
   `)
+}
+
+async function limitPluginWrites(ctx) {
+  await withTransaction(ctx.db, async client => {
+    await rateLimit(client, ['lingzhu-prepare'], 300, minute)
+    // Only the transport peer contributes to this limit; cap the number of rows for unverified callers.
+    const peer = ctx.req.socket?.remoteAddress || 'unknown'
+    const bucket = parseInt(hash(peer).slice(0, 4), 16) % 1024
+    await rateLimit(client, ['lingzhu-peer', bucket], 60, minute)
+  })
+}
+
+async function registerApp(client, ownerId, appId, agentId, cipher, maxApps) {
+  await client.query(`INSERT INTO users(id,subject,name) VALUES ($1,$2,'灵珠插件开发者')
+    ON CONFLICT(id) DO NOTHING`, [ownerId, 'service:' + ownerId])
+  await client.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [ownerId])
+  const { rows: [apps] } = await client.query(`SELECT COUNT(*)::int AS total, BOOL_OR(id=$2) AS registered
+    FROM apps WHERE owner_id=$1`, [ownerId, appId])
+  if (!apps.registered) {
+    if (apps.total >= maxApps) fail(429, 'app_limit_exceeded')
+    await client.query(`INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher)
+      VALUES ($1,$2,'信风推送 · 灵珠',$3,$4)`, [appId, ownerId, agentId, cipher])
+  }
 }
 
 async function prepare(ctx, agentId, data) {
@@ -34,14 +58,7 @@ async function prepare(ctx, agentId, data) {
   const ticket = keyFor(key, 'ticket', proofHash, operation)
   const requestId = keyFor(key, 'request', appId, account, operation === null ? ['proof', proofHash] : ['operation', operation])
   const ticketHash = hash(ticket)
-  // Charge before calling Rokid, including rejected proofs. Retries only reissue the same ticket.
-  await withTransaction(ctx.db, async client => {
-    await rateLimit(client, ['lingzhu-prepare'], 300, minute)
-    // Only the transport peer contributes to this limit; cap the number of rows for unverified callers.
-    const peer = ctx.req.socket?.remoteAddress || 'unknown'
-    const bucket = parseInt(hash(peer).slice(0, 4), 16) % 1024
-    await rateLimit(client, ['lingzhu-peer', bucket], 60, minute)
-  })
+  await limitPluginWrites(ctx)
   // Coalesce retries of one single-use proof across processes. The upstream call is bounded by its timeout.
   await withTransaction(ctx.db, async client => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('lingzhu.proof'), hashtext($1))", [proofHash])
@@ -55,16 +72,7 @@ async function prepare(ctx, agentId, data) {
     const cipher = ctx.seal(sk)
     await verifyAccount(ctx.provider, { id: appId, agent_id: agentId, sk_cipher: cipher }, account, code)
     // Only verified credentials reach storage. Distinct credentials can never overwrite each other.
-    await client.query(`INSERT INTO users(id,subject,name) VALUES ($1,$2,'灵珠插件开发者')
-      ON CONFLICT(id) DO NOTHING`, [ownerId, 'service:' + ownerId])
-    await client.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [ownerId])
-    const { rows: [apps] } = await client.query(`SELECT COUNT(*)::int AS total, BOOL_OR(id=$2) AS registered
-      FROM apps WHERE owner_id=$1`, [ownerId, appId])
-    if (!apps.registered) {
-      if (apps.total >= ctx.config.maxApps) fail(429, 'app_limit_exceeded')
-      await client.query(`INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher)
-        VALUES ($1,$2,'信风推送 · 灵珠',$3,$4)`, [appId, ownerId, agentId, cipher])
-    }
+    await registerApp(client, ownerId, appId, agentId, cipher, ctx.config.maxApps)
     // A random, unexposed token hash marks an active plugin subscription. Keep an existing device
     // token (and all outstanding tickets) valid when preparing a second reminder for this person.
     const { rows: [sub] } = await client.query(`
@@ -99,14 +107,68 @@ async function schedule(ctx, agentId, data) {
   ctx.json(200, { ...reminder, requestId: app.request_id })
 }
 
+// A request ID is an idempotency key only. The signature lets us issue IDs
+// without creating database rows or requiring a recipient at this stage.
+function issueRequestId(ctx, agentId, data) {
+  const operation = data.operationId == null || data.operationId === '' ? randomUUID() : validated(data.operationId, 128)
+  const seed = keyFor(ctx.config.key, 'v2-operation', agentId, operation)
+  const signature = keyFor(ctx.config.key, 'v2-request', agentId, seed)
+  ctx.json(200, { requestId: 'tw2.' + seed + '.' + signature })
+}
+
+function checkRequestId(key, agentId, value) {
+  if (value === undefined || value === '') fail(400, 'request_id_required')
+  const parts = typeof value === 'string' && /^tw2\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/.exec(value)
+  if (!parts) fail(400, 'invalid_request_id')
+  const expected = keyFor(key, 'v2-request', agentId, parts[1])
+  if (!timingSafeEqual(Buffer.from(expected), Buffer.from(parts[2]))) fail(400, 'invalid_request_id')
+}
+
+async function scheduleWithRequestId(ctx, agentId, data) {
+  checkRequestId(ctx.config.key, agentId, data.requestId)
+  const sk = validated(data.developerSk, 4096)
+  const account = validated(data.accountId)
+  await limitPluginWrites(ctx)
+  const ownerId = 'lingzhu_' + keyFor(ctx.config.key, 'owner', sk)
+  const appId = 'app_' + keyFor(ctx.config.key, 'app', ownerId, agentId)
+  const app = { id: appId, owner_id: ownerId }
+  // Register and enqueue in one transaction. Rokid checks the developer SK
+  // when the worker delivers the message; queued is not a delivery receipt.
+  const payload = { ...data, sendAt: data.sendAt === '' || data.sendAt === null ? undefined : data.sendAt }
+  const { reminder } = await enqueueReminder(ctx, app, payload, async client => {
+    await registerApp(client, ownerId, appId, agentId, ctx.seal(sk), ctx.config.maxApps)
+    // registerApp holds the owner lock through commit, serializing first use
+    // of an ID even when concurrent retries name different recipients.
+    const { rows: [prior] } = await client.query(`
+      SELECT s.account_id FROM notify_reminders r JOIN notify_subscriptions s ON s.id=r.subscription_id
+      WHERE r.app_id=$1 AND r.request_id=$2 LIMIT 1`, [appId, data.requestId])
+    if (prior && prior.account_id !== account) fail(409, 'idempotency_conflict')
+
+    await client.query(`
+      INSERT INTO notify_subscriptions(id,app_id,account_id,token_hash) VALUES ($1,$2,$3,$4)
+      ON CONFLICT(app_id,account_id) DO NOTHING`, [randomUUID(), appId, account, randomBytes(32).toString('hex')])
+    const { rows: [sub] } = await client.query(`
+      SELECT id,token_hash FROM notify_subscriptions WHERE app_id=$1 AND account_id=$2 FOR UPDATE`, [appId, account])
+    if (!sub?.token_hash) fail(403, 'subscription_revoked')
+    return sub
+  })
+  ctx.json(200, { ...reminder, requestId: data.requestId })
+}
+
+const tools = new Map([
+  ['/v1/lingzhu/prepare', prepare],
+  ['/v1/lingzhu/schedule', schedule],
+  ['/v2/lingzhu/prepare', issueRequestId],
+  ['/v2/lingzhu/schedule', scheduleWithRequestId],
+])
+
 export async function handleLingzhu(ctx) {
-  const path = ctx.url.pathname
-  if (path !== '/v1/lingzhu/prepare' && path !== '/v1/lingzhu/schedule') return false
+  const tool = tools.get(ctx.url.pathname)
+  if (!tool) return false
   if (!ctx.config.plugin) fail(404, 'not_found')
   if (ctx.req.method !== 'POST') fail(405, 'method_not_allowed')
   const data = await readObject(ctx)
   const agentId = validated(data.agentId, 128)
-  if (path === '/v1/lingzhu/prepare') await prepare(ctx, agentId, data)
-  else await schedule(ctx, agentId, data)
+  await tool(ctx, agentId, data)
   return true
 }
