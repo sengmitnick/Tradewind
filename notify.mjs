@@ -6,7 +6,7 @@ const hour = 60 * minute
 const maxAttempts = 4
 const leaseDuration = 2 * minute
 
-function fail(status, code) {
+export function fail(status, code) {
   throw Object.assign(new Error(code), { status, code })
 }
 
@@ -75,7 +75,7 @@ async function consumeQuota(db, ownerId, limit, now) {
   if (!rowCount) fail(429, 'monthly_quota_exceeded')
 }
 
-async function rateLimit(db, keyParts, max, duration) {
+export async function rateLimit(db, keyParts, max, duration) {
   const now = Date.now()
   const { rowCount } = await db.query(`
     INSERT INTO notify_limits AS l(key,expires_at,hits) VALUES ($1,$2,1)
@@ -87,7 +87,7 @@ async function rateLimit(db, keyParts, max, duration) {
   if (!rowCount) fail(429, 'rate_limited')
 }
 
-function validated(value, max = 256) {
+export function validated(value, max = 256) {
   if (typeof value !== 'string' || !value.length || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) {
     fail(400, 'invalid_input')
   }
@@ -129,7 +129,7 @@ function messageContent(value) {
   return value
 }
 
-async function readObject(ctx) {
+export async function readObject(ctx) {
   const value = await ctx.body()
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'invalid_input')
   return value
@@ -147,13 +147,7 @@ async function subscribe(ctx, app) {
     await rateLimit(client, ['verify-app', app.id], 300, minute)
     await rateLimit(client, ['verify-account', app.id, account], 6, hour)
   })
-  let verified
-  try {
-    verified = await provider.verify(app, account, proof)
-  } catch {
-    fail(502, 'verification_unavailable')
-  }
-  if (verified !== true) fail(403, 'verification_failed')
+  await verifyAccount(provider, app, account, proof)
 
   const token = secret()
   await db.query(`
@@ -161,6 +155,16 @@ async function subscribe(ctx, app) {
     ON CONFLICT(app_id,account_id) DO UPDATE SET token_hash=excluded.token_hash
   `, [randomUUID(), app.id, account, digest(token)])
   ctx.json(200, { subscriptionToken: token })
+}
+
+export async function verifyAccount(provider, app, account, proof) {
+  let verified
+  try {
+    verified = await provider.verify(app, account, proof)
+  } catch {
+    fail(502, 'verification_unavailable')
+  }
+  if (verified !== true) fail(403, 'verification_failed')
 }
 
 // Serialize token rotation, revocation, and reminder mutations for this subscription.
@@ -187,8 +191,7 @@ function scheduleTime(value) {
   return new Date(parsed).toISOString()
 }
 
-async function createReminder(ctx, app) {
-  const data = await readObject(ctx)
+export async function enqueueReminder(ctx, app, data, authorize) {
   if (typeof data.requestId !== 'string' || !data.requestId.trim()) fail(400, 'request_id_required')
   const requestId = validated(data.requestId, 128)
   const requested = scheduleTime(data.sendAt)
@@ -200,7 +203,7 @@ async function createReminder(ctx, app) {
   const now = Date.now()
   let created = false
   const row = await withTransaction(db, async client => {
-    const subscription = await authenticated(client, ctx.req, app)
+    const subscription = await authorize(client)
     const { rows: [existing] } = await client.query(
       'SELECT * FROM notify_reminders WHERE subscription_id=$1 AND request_id=$2', [subscription.id, requestId])
     if (existing) {
@@ -218,7 +221,13 @@ async function createReminder(ctx, app) {
     created = true
     return { id, status: 'queued', send_at: sendAt }
   })
-  ctx.json(created ? 201 : 200, summary(row))
+  return { created, reminder: summary(row) }
+}
+
+async function createReminder(ctx, app) {
+  const data = await readObject(ctx)
+  const { created, reminder } = await enqueueReminder(ctx, app, data, client => authenticated(client, ctx.req, app))
+  ctx.json(created ? 201 : 200, reminder)
 }
 
 async function changeReminder(ctx, app, id, action) {

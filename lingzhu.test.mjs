@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import test from 'node:test'
+import { createTestDatabase } from './test-support/postgres.mjs'
+import { initConsole } from './console.mjs'
+import { initNotify, tick } from './notify.mjs'
+import { credentialVault } from './provider.mjs'
+import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
+
+async function setup(t, quota = 1000) {
+  const { db } = await createTestDatabase(t)
+  const config = { key: randomBytes(32), monthlyQuota: quota, maxApps: 3, plugin: true }
+  const vault = credentialVault(config.key)
+  await initConsole(db)
+  await initNotify(db)
+  await initLingzhu(db, config.plugin)
+  const checked = []
+  const sent = []
+  const provider = {
+    async verify(app, account, code) {
+      if (checked.includes(code)) return false
+      checked.push(code)
+      return code.startsWith(account + ':') && ['alpha-sk', 'beta-sk'].includes(vault.open(app.sk_cipher))
+    },
+    async send(app, account, id, content) { sent.push({ agent: app.agent_id, account, id, content }) },
+  }
+  async function post(action, input) {
+    let response
+    assert.equal(await handleLingzhu({ db, config, provider, seal: vault.seal,
+      req: { method: 'POST', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+      url: new URL('/v1/lingzhu/' + action, 'https://localhost'), body: async () => input,
+      json(code, value) { response = { code, ...value } } }), true)
+    return response
+  }
+  return { checked, config, db, post, sent, tick: () => tick({ db, provider }) }
+}
+
+const proof = { developerSk: 'alpha-sk', agentId: 'alpha', accountId: 'self', code: 'self:code1', consent: true, operationId: 'todo-1' }
+
+test('Lingzhu plugin scopes a single-use proof to its account and agent and accepts retries without duplicate reminders', async t => {
+  const { checked, config, db, post, sent, tick } = await setup(t, 2)
+  await assert.rejects(post('prepare', { ...proof, developerSk: undefined }), { code: 'invalid_input' })
+  await assert.rejects(post('prepare', { ...proof, consent: false }), { code: 'consent_required' })
+  await assert.rejects(post('prepare', { ...proof, code: 'different-user:wrong' }), { code: 'verification_failed' })
+  await assert.rejects(post('prepare', { ...proof, developerSk: 'bogus', code: 'self:fake' }), { code: 'verification_failed' })
+  for (const table of ['users', 'apps', 'notify_subscriptions', 'lingzhu_tickets']) {
+    assert.equal((await db.query('SELECT 1 FROM ' + table)).rowCount, 0)
+  }
+  const [first, concurrent] = await Promise.all([post('prepare', proof), post('prepare', proof)])
+  assert.equal(checked.filter(code => code === proof.code).length, 1)
+  assert.deepEqual(first, concurrent)
+  await assert.rejects(post('prepare', { ...proof, operationId: 'other-task' }), { code: 'proof_already_used' })
+  const another = await post('prepare', { ...proof, code: 'self:code2', operationId: 'todo-2' })
+  assert.notEqual(another.requestId, first.requestId)
+  const request = { agentId: 'alpha', ticket: first.ticket, content: '喝水' }
+  await assert.rejects(post('schedule', { ...request, agentId: 'beta' }), { code: 'invalid_ticket' })
+  await assert.rejects(post('schedule', { ...request, ticket: first.requestId }), { code: 'invalid_ticket' })
+  const results = await Promise.all([post('schedule', request), post('schedule', { ...request, accountId: 'other-user', requestId: 'forged' })])
+  assert.deepEqual(results.map(x => x.code).sort(), [200, 200])
+  assert.equal(results[0].requestId, first.requestId)
+  assert.equal(results[0].id, results[1].id)
+  assert.equal(results[0].status, 'queued')
+  await assert.rejects(post('schedule', { ...request, content: '冲突' }), { code: 'idempotency_conflict' })
+  assert.equal(await tick(), 1)
+  assert.deepEqual(sent, [{ agent: 'alpha', account: 'self', id: results[0].id, content: request.content }])
+  const future = { ...request, ticket: another.ticket, sendAt: '2099-01-02T13:00:00+08:00' }
+  assert.equal((await post('schedule', future)).sendAt, '2099-01-02T05:00:00.000Z')
+  assert.equal(await tick(), 0)
+  const third = await post('prepare', { ...proof, accountId: 'second', code: 'second:code1' })
+  assert.notEqual(third.requestId, first.requestId)
+  await assert.rejects(post('schedule', { ...request, ticket: third.ticket }), { code: 'monthly_quota_exceeded' })
+  assert.equal((await db.query('SELECT used FROM notify_quota')).rows[0].used, 2)
+  config.plugin = false
+  await assert.rejects(post('schedule', request), { code: 'not_found' })
+})
+
+test('fresh proofs can recover expired tickets for one operation; revoked and expired tickets cannot enqueue', async t => {
+  const { db, post } = await setup(t)
+  const first = await post('prepare', proof)
+  const request = { agentId: 'alpha', ticket: first.ticket, content: '记得吃饭' }
+  const { id } = await post('schedule', request)
+  await db.query('UPDATE lingzhu_tickets SET expires_at=0')
+  await assert.rejects(post('schedule', request), { code: 'invalid_ticket' })
+  const renewed = await post('prepare', { ...proof, code: 'self:new-proof' })
+  assert.notEqual(renewed.ticket, first.ticket)
+  assert.equal(renewed.requestId, first.requestId)
+  assert.equal((await post('schedule', { ...request, ticket: renewed.ticket })).id, id)
+  await db.query('UPDATE notify_subscriptions SET token_hash=NULL')
+  await assert.rejects(post('schedule', { ...request, ticket: renewed.ticket }), { code: 'invalid_ticket' })
+  const { operationId, ...simple } = proof
+  const manual = await post('prepare', { ...simple, code: 'self:manual' })
+  assert.equal((await post('prepare', { ...simple, code: 'self:manual' })).ticket, manual.ticket)
+  assert.equal((await post('schedule', { ...request, ticket: manual.ticket })).code, 200)
+  await assert.rejects(post('schedule', { ...request, ticket: renewed.ticket }), { code: 'invalid_ticket' })
+})
+
+
+test('self-service credentials isolate applications, quotas, grants and encrypted SK even with identical agent IDs', async t => {
+  const { config, db, post } = await setup(t, 1)
+  const a = await post('prepare', proof)
+  const b = await post('prepare', { ...proof, code: 'self:from-other-developer', developerSk: 'beta-sk' })
+  const c = await post('prepare', { ...proof, code: 'self:from-other-agent', agentId: 'beta' })
+  assert.equal(new Set([a.requestId, b.requestId, c.requestId]).size, 3)
+  const { rows: apps } = await db.query('SELECT agent_id,owner_id,sk_cipher FROM apps ORDER BY created_seq')
+  const vault = credentialVault(config.key)
+  assert.deepEqual(apps.map(app => vault.open(app.sk_cipher)), ['alpha-sk', 'beta-sk', 'alpha-sk'])
+  assert.notEqual(apps[0].sk_cipher, 'alpha-sk')
+  assert.notEqual(apps[0].owner_id, apps[1].owner_id)
+  assert.equal(apps[0].owner_id, apps[2].owner_id)
+  const data = { agentId: 'alpha', content: '同名待办' }
+  const first = await post('schedule', { ...data, ticket: a.ticket })
+  const second = await post('schedule', { ...data, ticket: b.ticket })
+  assert.notEqual(first.id, second.id)
+  await assert.rejects(post('schedule', { ...data, ticket: c.ticket }), { code: 'invalid_ticket' })
+  await assert.rejects(post('schedule', { ...data, agentId: 'beta', ticket: c.ticket }), { code: 'monthly_quota_exceeded' })
+  assert.equal((await db.query('SELECT * FROM notify_quota')).rowCount, 2)
+})
+
+test('unverified agent IDs and SKs cannot expand rate-limit storage or exceed the provider-call budget', async t => {
+  const { checked, db, post } = await setup(t)
+  for (let i = 0; i < 60; i++) {
+    await assert.rejects(post('prepare', { ...proof, agentId: 'unknown-' + i, developerSk: 'invalid-' + i,
+      code: 'self:unverified-' + i }), { code: 'verification_failed' })
+  }
+  await assert.rejects(post('prepare', proof), { code: 'rate_limited' })
+  assert.equal(checked.length, 60)
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM notify_limits')).rows[0].n, 2)
+  assert.equal((await db.query('SELECT id FROM apps')).rowCount, 0)
+})
+
+test('concurrent self-service registrations respect the per-credential app cap while existing agents remain usable', async t => {
+  const { db, post } = await setup(t)
+  const results = await Promise.allSettled(['a', 'b', 'c', 'd', 'e'].map(agentId =>
+    post('prepare', { ...proof, agentId, code: 'self:' + agentId })))
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 3)
+  for (const result of results.filter(result => result.status === 'rejected')) {
+    assert.equal(result.reason.code, 'app_limit_exceeded')
+    assert.equal(result.reason.status, 429)
+  }
+  const { rows } = await db.query('SELECT agent_id FROM apps')
+  assert.equal(rows.length, 3)
+  const known = { ...proof, agentId: rows[0].agent_id }
+  const replay = await post('prepare', { ...known, code: 'self:' + known.agentId })
+  const fresh = await post('prepare', { ...known, code: 'self:fresh' })
+  assert.equal(replay.requestId, fresh.requestId)
+  assert.equal((await post('prepare', { ...proof, agentId: 'fourth', developerSk: 'beta-sk', code: 'self:other-sk' })).code, 200)
+  assert.equal((await db.query('SELECT * FROM apps')).rowCount, 4)
+})

@@ -2,6 +2,12 @@
 
 为没有自建后端的 AIUI 应用托管 Rokid 眼镜通知。开发者用微信登录，填写应用名称、Rokid 智能体 ID 和开发者 SK，获得平台 App ID。用户在应用内开启提醒后，眼镜端通过一次 HTTPS POST 完成订阅。此后，应用可以逐条指定通知文案、发送时间和可选的跳转页面。应用退出后仍由信风推送按时投递。
 
+## 周末分享 · 信风待办
+
+[灵珠插件及工作流配置](plugins/lingzhu/) · [信风待办 AIUI 示例](examples/tradewind-todo/)
+
+分享时直接使用灵珠插件。开发者在自己的灵珠工作流里配置智能体 ID，将所属开发者的 Rokid SK 绑定到准备提醒节点。信风首次验证成功后自动接入，无需注册插件用户或微信登录。体验者在眼镜上同意提醒后，应用从当前 Rokid 账号取得投递所需的信息。两步分别校验收件人并生成 `requestId`、把本次文案和发送时间写入投递队列。同一条待办重试时使用同一个编号。
+
 ## 启动
 
 使用 Node.js 24+ 和 PostgreSQL。先为本地演示创建数据库，下例假定本机 PostgreSQL 已启动，并允许当前用户创建和连接数据库。
@@ -165,18 +171,18 @@ node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
 ### 在 Dokploy 创建 Web 应用
 
 1. 创建 **Application**，在 **General** 选择 **Docker** 镜像源，将 GitHub Actions 发布摘要中的完整镜像引用填入 **Docker Image**。私有 ACR 的 Registry URL 为 `qinglion-registry.cn-hangzhou.cr.aliyuncs.com`，配置有拉取权限的用户名和密码。
-2. 在 **Environment** 填写以下五项。数据库连接串使用 Web 容器可以访问的主机名，例如 Dokploy PostgreSQL 服务的内部主机名。将用户名和密码中的特殊字符做 URL 编码，并按数据库提供方的要求保留 TLS 连接参数。
+2. 在 **Environment** 填写下列三项即可运行灵珠插件。数据库连接串使用 Web 容器可以访问的主机名，例如 Dokploy PostgreSQL 服务的内部主机名。将用户名和密码中的特殊字符做 URL 编码，并按数据库提供方的要求保留 TLS 连接参数。
 
    ```dotenv
    DATABASE_URL=postgresql://tradewind:CHANGE_ME@postgres-host:5432/tradewind
    PUBLIC_ORIGIN=https://notify.example.com
-   WECHAT_APP_ID=网站应用的AppID
-   WECHAT_APP_SECRET=同一网站应用的AppSecret
    CREDENTIAL_KEY=首次部署时生成的Base64密钥
    ```
 
+   开发者自己的 Rokid SK 在灵珠里配置。启用网站的微信控制台时，可另加 `WECHAT_APP_ID` 和 `WECHAT_APP_SECRET`。
+
    运行 `openssl rand -base64 32` 生成主密钥并独立备份。后续更新和恢复沿用原值，开发者在控制台登记的 Rokid SK 由该密钥加密。
-3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。在微信开放平台的网站应用配置中将授权回调域设为该域名，程序使用的回调地址为 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
+3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。启用微信登录时，在微信开放平台的网站应用配置中将授权回调域设为该域名，程序使用的回调地址为 `${PUBLIC_ORIGIN}/auth/wechat/callback`。
 4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。更新时在 Docker Image 中换用新版本的镜像引用并重新部署。
 
 ### GitHub Actions 发布到阿里云 ACR
@@ -187,8 +193,8 @@ node --env-file=.env scripts/import-sqlite.mjs /path/to/notify.sqlite
 
 ### 其他部署方式
 
-- **Raw Compose** 可使用 [compose.production.yml](compose.production.yml)。除上述五项外，再将 `TRADEWIND_IMAGE` 设为已发布镜像的完整引用。
-- **从源码构建** 可复制 [.env.example](.env.example) 为 `.env`，填入连接信息和微信配置，运行 `docker compose up -d --build`。通过反向代理将正式域名转发到 `127.0.0.1:4387`。
+- **Raw Compose** 可使用 [compose.production.yml](compose.production.yml)。除上述三项外，再将 `TRADEWIND_IMAGE` 设为已发布镜像的完整引用。
+- **从源码构建** 可复制 [.env.example](.env.example) 为 `.env`，填入连接信息和对应入口的凭据，运行 `docker compose up -d --build`。通过反向代理将正式域名转发到 `127.0.0.1:4387`。
 - **直接运行 Node** 可在源码目录执行 `npm ci --omit=dev` 和 `npm start`，用进程管理器守护 Web 和定时投递进程。
 
 ### 正式联调

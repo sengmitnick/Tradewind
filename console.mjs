@@ -176,7 +176,7 @@ async function finishWechat(ctx) {
 async function getConsole(ctx, user) {
   const { db, config } = ctx
   const capabilities = {
-    demo: localDemo(ctx), maxApps: config.maxApps,
+    pluginReady: Boolean(config.plugin), demo: localDemo(ctx), maxApps: config.maxApps,
     wechatReady: Boolean(!config.demo && config.wechatId && config.wechatSecret),
   }
   if (!user) {

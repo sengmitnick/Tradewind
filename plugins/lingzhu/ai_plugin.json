@@ -1,0 +1,24 @@
+{
+  "schema_version": "v1",
+  "name_for_model": "tradewind_push",
+  "name_for_human": "信风推送",
+  "description_for_model": "用户在应用内确认提醒后，通过 prepareReminder 校验本次收件人，再通过 scheduleReminder 提交即时或定时通知。接收人凭据来自眼镜端账号接口，工作流传递票据，插件生成 requestId。",
+  "description_for_human": "为 Rokid 眼镜上的用户创建即时或定时提醒。应用提供内容和时间，信风推送负责定时投递。",
+  "auth": {
+    "type": "none",
+    "sub_type": "",
+    "payload": ""
+  },
+  "logo_url": "basecloud/prod/coze/plugin_default_icon.png",
+  "api": {
+    "type": "openapi"
+  },
+  "common_params": {
+    "body": [],
+    "path": [],
+    "query": [],
+    "header": [
+      { "name": "User-Agent", "value": "Coze/1.0" }
+    ]
+  }
+}

@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { createService, readConfig } from './server.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { createNotifyClient } from './sdk/notify.js'
+import { submitTask } from './examples/tradewind-todo/src/lib/todo.js'
 
 test('HTTP workflow from developer login through a queued reminder, restart, open and unsubscribe', async t => {
   const { databaseUrl } = await createTestDatabase(t)
@@ -118,11 +119,11 @@ test('HTTP workflow from developer login through a queued reminder, restart, ope
   assert.equal(preflight.headers.get('access-control-allow-origin'), '*')
 })
 
-test('startup requires PostgreSQL; live mode enforces WeChat credentials, HTTPS and its persisted key', async t => {
+test('live startup requires PostgreSQL, HTTPS and its persisted key', async t => {
   const { databaseUrl } = await createTestDatabase(t)
   const env = { DATABASE_URL: databaseUrl, PUBLIC_ORIGIN: 'https://notify.example.com',
     WECHAT_APP_ID: 'wx-test', WECHAT_APP_SECRET: 'dummy', CREDENTIAL_KEY: randomBytes(32).toString('base64') }
-  assert.throws(() => readConfig({ DATABASE_URL: databaseUrl }), /WECHAT_APP_ID/)
+  assert.throws(() => readConfig({ ...env, WECHAT_APP_ID: '' }), /WECHAT_APP_ID/)
   assert.throws(() => readConfig({ ...env, DATABASE_URL: undefined }), /DATABASE_URL/)
   assert.throws(() => readConfig({ ...env, PUBLIC_ORIGIN: 'http://notify.example.com' }), /HTTPS/)
   const cfg = readConfig(env)
@@ -160,4 +161,69 @@ test('real provider adapter uses each registered agent and verifies Rokid busine
     await assert.rejects(provider.send(app, 'a', 'id', 'x', 'pages/index', {}), e =>
       e.retryable === retryable && e.deliveryUnknown === unknown)
   }
+})
+
+test('plugin-only HTTP deployment verifies a glasses account and delivers one reminder on replay', async t => {
+  const { databaseUrl } = await createTestDatabase(t)
+  const env = { PUBLIC_ORIGIN: 'https://stage.example.invalid', DATABASE_URL: databaseUrl,
+    CREDENTIAL_KEY: randomBytes(32).toString('base64') }
+  const sent = []
+  const service = await createService(readConfig(env), { worker: false, fetchImpl: async (url, init) => {
+    const body = JSON.parse(init.body)
+    if (url.endsWith('/checkAccountCode')) {
+      assert.deepEqual(body, { accountId: 'wearer', code: 'one-time-proof', developerSk: 'stage-test-sk' })
+      return Response.json({ code: 1, data: { checkResult: true } })
+    }
+    assert.ok(url.endsWith('/metis/callback/message'))
+    sent.push(body)
+    return Response.json({ code: 1, data: { success: true } })
+  } })
+  t.after(() => service.stop())
+  await new Promise(resolve => service.server.listen(0, '127.0.0.1', resolve))
+  const origin = 'http://127.0.0.1:' + service.server.address().port
+  const consoleState = await (await fetch(origin + '/api/console')).json()
+  assert.equal(consoleState.user, null)
+  assert.equal(consoleState.wechatReady, false)
+  const manifest = await (await fetch(origin + '/plugins/lingzhu/ai_plugin.json')).json()
+  assert.equal(manifest.api.type, 'openapi')
+  const definition = await (await fetch(origin + '/plugins/lingzhu/openapi.yaml')).text()
+  assert.ok(definition.includes(env.PUBLIC_ORIGIN))
+  assert.equal(manifest.auth.type, 'none')
+  async function invoke(tool, body) {
+    const response = await fetch(origin + '/v1/lingzhu/' + tool, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await response.json()
+    assert.ok(response.ok, JSON.stringify(data))
+    return data
+  }
+  let task = { operationId: 'todo-1', content: '稍后领取资料', sendAt: new Date().toISOString() }
+  let dropFirst = true
+  const fromGlasses = () => submitTask({
+    task, account: { accountId: 'wearer', code: 'one-time-proof' }, save: saved => { task = saved },
+    invoke: async (tool, input) => {
+      assert.equal(input.developerSk, undefined)
+      assert.equal(input.agentId, undefined)
+      // These constants belong to the developer's private Lingzhu nodes.
+      const params = { ...input, agentId: 'demo-agent' }
+      if (tool === 'prepare') params.developerSk = 'stage-test-sk'
+      const reply = await invoke(tool, params)
+      if (tool === 'schedule' && dropFirst) {
+        dropFirst = false
+        throw Error('dropped workflow response')
+      }
+      return reply
+    },
+  })
+  await assert.rejects(fromGlasses(), /dropped workflow response/)
+  const originalId = task.requestId
+  assert.ok(originalId)
+  await fromGlasses()
+  assert.equal(task.requestId, originalId)
+  assert.ok(task.reminderId)
+  assert.equal(await service.tick(), 1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].account_id, 'wearer')
+  assert.deepEqual(sent[0].message, { agent_id: 'demo-agent', content: task.content })
 })

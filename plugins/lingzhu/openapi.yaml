@@ -1,0 +1,128 @@
+openapi: 3.0.1
+info:
+  title: 信风推送
+  version: '1.0.0'
+  description: 为当前 Rokid 用户创建即时或定时通知。
+servers:
+  - url: https://notify.example.com
+paths:
+  /v1/lingzhu/prepare:
+    post:
+      operationId: prepareReminder
+      summary: 校验收件账号并取得本次提醒的票据
+      description: 每条待办单独准备。工作流传入眼镜端获取的真实账号和一次性校验码，接收插件生成的 requestId 和票据。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agentId, developerSk, accountId, code, consent]
+              properties:
+                agentId:
+                  type: string
+                  description: 通知来源，填写当前开发者已发布的 AIUI 智能体 ID。
+                  maxLength: 128
+                developerSk:
+                  type: string
+                  format: password
+                  writeOnly: true
+                  description: 智能体所属开发者的 Rokid SK，在私有工作流的准备节点配置。
+                accountId:
+                  type: string
+                  description: 眼镜端 getProfile() 返回的当前 Rokid 账号 ID。
+                code:
+                  type: string
+                  description: 同一次 getProfile() 返回的短效账号校验码。
+                consent:
+                  type: boolean
+                  description: 用户在应用中确认接收本条提醒后传 true。
+                  enum: [true]
+                operationId:
+                  type: string
+                  maxLength: 128
+                  description: 应用保存的本次待办标识。跨会话重试时复用，即使重新获取校验码，也能获得原 requestId。
+      responses:
+        '200':
+          description: 校验通过。票据有效期十分钟，用于提交这一条提醒。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, requestId]
+                properties:
+                  ticket:
+                    type: string
+                    description: 当前账号和智能体的短效票据，传给 scheduleReminder。
+                  requestId:
+                    type: string
+                    description: 信风签发的请求键，供关联结果。
+        default:
+          $ref: '#/components/responses/Failure'
+  /v1/lingzhu/schedule:
+    post:
+      operationId: scheduleReminder
+      summary: 创建或恢复一条提醒
+      description: 复用上一步的票据提交通知。响应丢失时原样重试，已创建的提醒会返回同一条记录。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agentId, ticket, content]
+              properties:
+                agentId:
+                  type: string
+                  description: 与 prepareReminder 相同的 AIUI 智能体 ID。
+                ticket:
+                  type: string
+                  description: prepareReminder 签发的票据。
+                content:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  description: 眼镜上显示的通知文案。
+                sendAt:
+                  type: string
+                  format: date-time
+                  description: 含时区的具体发送时间。省略时立即入队，重试时沿用原值。
+      responses:
+        '200':
+          description: 提醒已入队，重复提交返回已有提醒。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reminder'
+        default:
+          $ref: '#/components/responses/Failure'
+components:
+  schemas:
+    Reminder:
+      type: object
+      required: [id, status, sendAt, requestId]
+      properties:
+        id:
+          type: string
+          description: 提醒记录 ID。
+        status:
+          type: string
+          description: 投递状态，新建时为 queued。
+        sendAt:
+          type: string
+          format: date-time
+          description: 队列记录的发送时间。
+        requestId:
+          type: string
+          description: prepareReminder 签发的请求键。
+  responses:
+    Failure:
+      description: 调用失败，error 包含错误代码。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string

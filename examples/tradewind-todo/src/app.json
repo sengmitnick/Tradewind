@@ -1,0 +1,15 @@
+{
+  "pages": [
+    "pages/index/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "信风待办",
+    "navigationBarStyle": "custom",
+    "viewport": {
+      "width": "device-width"
+    }
+  },
+  "agentName": "信风待办",
+  "agentDesc": "在眼镜上确认一条待办，退出应用后按时收到信风提醒。",
+  "agentPrompt": "打开 pages/index/index。用户说出待办和时间时，将事项传入 content，相对时间传 delaySeconds，绝对时间传带时区的 sendAt。在眼镜上由用户确认预约。"
+}

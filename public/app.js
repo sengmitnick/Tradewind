@@ -114,17 +114,16 @@ function home() {
   const actions = el('div', 'actions')
   if (model.wechatReady !== false && !model.demo) {
     actions.append(link('微信扫码登录', '/auth/wechat', 'button primary'))
-  } else {
-    const unavailable = btn('微信扫码登录', () => {})
-    unavailable.disabled = true
-    unavailable.title = model.demo ? '本地演示使用独立的模拟账号' : '管理员配置微信开放平台凭据后可用'
-    actions.append(unavailable)
+  }
+  if (model.pluginReady) {
+    actions.append(link('灵珠插件配置', '/plugins/lingzhu/ai_plugin.json', 'button'),
+      link('OpenAPI 定义', '/plugins/lingzhu/openapi.yaml', 'button'))
   }
   if (model.demo) actions.append(btn('进入本地演示', event => loginAction(event.currentTarget, '/auth/demo'), 'button primary'))
   const intro = el('div', '', el('p', 'eyebrow', 'AIUI Notify / 开发者平台'),
     el('h1', '', '给眼镜应用', el('br'), '接上通知'),
     el('p', 'lead', '用一个 POST 向 Rokid 眼镜发送文字提醒。支持定时投递，也可以指定用户点击后打开的应用页面。'), actions)
-  if (!model.demo && model.wechatReady === false) intro.append(el('p', 'note', '平台管理员配置微信开放平台凭据后即可扫码登录。'))
+  if (model.pluginReady) intro.append(el('p', 'note', '在灵珠创建插件时，将这两份文件分别粘贴到 JSON 和 YAML 编辑框。'))
   const preview = el('div', 'visual', el('span', 'hud-label', 'ROKID GLASSES'),
     el('div', 'hud',
       el('div', 'hud-top', el('span', '', '练习提醒'), signal('signal')),

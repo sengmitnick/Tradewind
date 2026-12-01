@@ -8,6 +8,7 @@ import { initConsole, handleConsole } from './console.mjs'
 import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { demoProvider, handleDemo } from './demo.mjs'
+import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
 
 const root = dirname(fileURLToPath(import.meta.url))
 
@@ -15,8 +16,11 @@ export function readConfig(env = process.env, demo = false) {
   const port = Number(env.PORT || 4387)
   if (!Number.isInteger(port) || port <= 0 || port > 65535) throw Error('Invalid PORT')
   const origin = demo ? 'http://127.0.0.1:' + port : env.PUBLIC_ORIGIN
-  if (!demo && (!origin || !env.WECHAT_APP_ID || !env.WECHAT_APP_SECRET || !env.CREDENTIAL_KEY)) {
-    throw Error('Configure PUBLIC_ORIGIN, WECHAT_APP_ID, WECHAT_APP_SECRET and CREDENTIAL_KEY in .env (or run npm run demo)')
+  if (!demo) {
+    if (!origin || !env.CREDENTIAL_KEY) throw Error('Configure PUBLIC_ORIGIN and CREDENTIAL_KEY')
+    if (Boolean(env.WECHAT_APP_ID) !== Boolean(env.WECHAT_APP_SECRET)) {
+      throw Error('Set both WECHAT_APP_ID and WECHAT_APP_SECRET to enable WeChat login')
+    }
   }
   const databaseUrl = requireDatabaseUrl(env.DATABASE_URL)
   const base = new URL(origin)
@@ -26,7 +30,7 @@ export function readConfig(env = process.env, demo = false) {
   return {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
-    databaseUrl,
+    databaseUrl, plugin: !demo,
     monthlyQuota: 1000, maxApps: 3,
   }
 }
@@ -85,7 +89,10 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
   const vault = credentialVault(config.key)
   const db = createPool(config.databaseUrl)
   try {
-    await withTransaction(db, client => initializeStore(client, config.demo, vault))
+    await withTransaction(db, async client => {
+      await initializeStore(client, config.demo, vault)
+      if (config.plugin) await initLingzhu(client, config.plugin)
+    })
   } catch (error) {
     await db.end()
     throw error
@@ -106,7 +113,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
     try {
       if (config.demo && req.headers.host !== new URL(config.origin).host) throw httpError(403, 'loopback_only')
       const url = new URL(req.url, config.origin)
-      if (url.pathname.startsWith('/v1/')) {
+      if (url.pathname.startsWith('/v1/apps/')) {
         // Only device endpoints accept cross-origin requests. They ignore web sessions.
         res.setHeader('Access-Control-Allow-Origin', '*')
         if (req.method === 'OPTIONS') {
@@ -120,7 +127,13 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         catch { return json(503, { ok: false }) }
         return json(200, { ok: true })
       }
-      if (await handleConsole(ctx) || await handleNotify(ctx) || await handleDemo(ctx)) return
+      if (await handleLingzhu(ctx) || await handleConsole(ctx) || await handleNotify(ctx) || await handleDemo(ctx)) return
+      if (config.plugin && req.method === 'GET' &&
+          ['/plugins/lingzhu/ai_plugin.json', '/plugins/lingzhu/openapi.yaml'].includes(url.pathname)) {
+        const template = readFileSync(resolve(root, '.' + url.pathname), 'utf8')
+        res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/yaml; charset=utf-8' })
+        return res.end(template.replaceAll('https://notify.example.com', () => config.origin))
+      }
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
         const asset = readFileSync(resolve(root, file[0]))
