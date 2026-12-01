@@ -185,6 +185,10 @@ test('plugin-only HTTP deployment issues a request ID before confirmation and de
   const definition = await (await fetch(origin + '/plugins/lingzhu/openapi.yaml')).text()
   assert.ok(definition.split('\n').includes('  - url: ' + env.PUBLIC_ORIGIN))
   assert.match(definition, /developerSk:\n\s+type: string\b/)
+  assert.match(definition, /- name: developerSk\n\s+in: header\n\s+required: true/)
+  for (const [, name] of definition.matchAll(/^\s*- name: (.+)$/gm)) {
+    assert.match(name, /^[A-Za-z][A-Za-z0-9]*$/, 'Invalid Lingzhu tool parameter: ' + name)
+  }
   assert.doesNotMatch(definition, /^\s+(?:consent|code|ticket):/m)
   assert.doesNotMatch(definition, /^\s*format:\s*(?:password|date-time)\b/m)
   assert.equal(manifest.auth.type, 'none')
@@ -238,9 +242,9 @@ test('GET reminders isolates developers and agents and paginates all or one acco
     const { requestId } = await post('prepare', { agentId })
     return post('schedule', { agentId, developerSk, requestId, accountId, content: '回顾待办', sendAt })
   }
-  async function list(params, sk = developer, expected = 200) {
+  async function list(params, headers = { developerSk: developer }, expected = 200) {
     const r = await fetch(base + 'reminders?' + new URLSearchParams(params),
-      { headers: sk ? { 'X-Developer-SK': sk } : {} })
+      { headers })
     assert.match(r.headers.get('Cache-Control') ?? '', /no-store/i)
     assert.equal(r.status, expected)
     return r.json()
@@ -254,13 +258,17 @@ test('GET reminders isolates developers and agents and paginates all or one acco
   await db.query("UPDATE notify_reminders SET status='sent' WHERE id=$1", [alice.id])
 
   const all = await list({ agentId })
+  assert.deepEqual(await list({ agentId }, { 'X-Developer-SK': developer }), all)
+  assert.deepEqual(await list({ agentId }, { developerSk: developer, 'X-Developer-SK': developer }), all)
+  assert.deepEqual(await list({ agentId }, { developerSk: developer, 'X-Developer-SK': other }, 400),
+    { error: 'conflicting_developer_sk' })
   assert.equal(all.nextCursor, '')
   assert.deepEqual(all.items.map(r => r.id).sort(), [alice.id, bob.id].sort())
   const aliceItem = { id: alice.id, requestId: alice.requestId, agentId, accountId: 'alice',
     content: '回顾待办', status: 'sent', createdAt: new Date(instant).toISOString(), sendAt }
   assert.deepEqual(await list({ agentId, accountId: 'alice' }), { items: [aliceItem], nextCursor: '' })
   assert.equal(all.items.find(r => r.id === bob.id).status, 'queued')
-  assert.deepEqual((await list({ agentId }, other)).items.map(r => r.id), [outside.id])
+  assert.deepEqual((await list({ agentId }, { developerSk: other })).items.map(r => r.id), [outside.id])
   assert.deepEqual(await list({ agentId, accountId: 'nobody' }), { items: [], nextCursor: '' })
 
   const first = await list({ agentId, limit: '1' })
@@ -268,22 +276,22 @@ test('GET reminders isolates developers and agents and paginates all or one acco
   const second = await list({ agentId, limit: '1', cursor: first.nextCursor })
   assert.equal(second.nextCursor, '')
   assert.deepEqual([...first.items, ...second.items], all.items)
-  await list({ agentId, accountId: 'alice', cursor: first.nextCursor }, developer, 400)
-  await list({ agentId, cursor: first.nextCursor }, other, 400)
-  await list({ agentId }, '', 401)
-  await list({ agentId, developerSk: developer }, '', 401)
-  await list({ agentId, developerSk: developer }, developer, 400)
-  await list({ agentId, accountId: '' }, developer, 400)
-  await list({ agentId, limit: '101' }, developer, 400)
-  await list({ agentId, cursor: 'not-a-cursor' }, developer, 400)
+  await list({ agentId, accountId: 'alice', cursor: first.nextCursor }, { developerSk: developer }, 400)
+  await list({ agentId, cursor: first.nextCursor }, { developerSk: other }, 400)
+  await list({ agentId }, {}, 401)
+  await list({ agentId, developerSk: developer }, {}, 401)
+  await list({ agentId, developerSk: developer }, { developerSk: developer }, 400)
+  await list({ agentId, accountId: '' }, { developerSk: developer }, 400)
+  await list({ agentId, limit: '101' }, { developerSk: developer }, 400)
+  await list({ agentId, cursor: 'not-a-cursor' }, { developerSk: developer }, 400)
 
   // Console registrations have independent owner IDs and can rotate their encrypted SK.
   await db.query("INSERT INTO users(id,subject,name) VALUES('console-owner','wx:test','Test')")
   await db.query(`UPDATE apps SET owner_id='console-owner' WHERE id=(
     SELECT app_id FROM notify_reminders WHERE id=$1)`, [outside.id])
-  assert.deepEqual((await list({ agentId }, other)).items.map(r => r.id), [outside.id])
+  assert.deepEqual((await list({ agentId }, { developerSk: other })).items.map(r => r.id), [outside.id])
   await db.query("UPDATE apps SET sk_cipher=$1 WHERE owner_id='console-owner'",
     [credentialVault(config.key).seal(developer)])
   assert.deepEqual((await list({ agentId })).items.map(r => r.id).sort(), [alice.id, bob.id, outside.id].sort())
-  assert.deepEqual((await list({ agentId }, other)).items, [])
+  assert.deepEqual((await list({ agentId }, { developerSk: other })).items, [])
 })

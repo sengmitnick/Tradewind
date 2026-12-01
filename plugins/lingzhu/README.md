@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | `prepareReminder` 领取请求 ID | `agentId` | 可选 `operationId` | `requestId` |
 | `scheduleReminder` 预约通知 | 同一 `agentId`、所属开发者的 `developerSk` | `requestId`、`accountId`、`content`；可选 `sendAt`、`route`、`parameters` | `id`、`status`、`sendAt`、`requestId` |
-| `listReminders` 查询通知 | `agentId`、私有请求头 `X-Developer-SK` | 可选 `accountId`、`limit`、`cursor` | `items`、`nextCursor` |
+| `listReminders` 查询通知 | `agentId`、私有请求头 `developerSk` | 可选 `accountId`、`limit`、`cursor` | `items`、`nextCursor` |
 
 ## 导入和试运行
 
@@ -15,17 +15,19 @@
 3. 打开 **scheduleReminder → 试运行**，粘贴前一步的 `requestId`，填写同一 `agentId`、该开发者的 `developerSk`、自己的 Rokid `accountId` 和一条提醒文案。使用当前账号的 `getProfile().accountId` 即可，`code` 为空也可预约。关闭「保存调试结果为工具使用示例」，再运行。返回 `queued` 表示已入队，眼镜收到通知后才完成真机投递验证。
 4. 预约未来的提醒时，`sendAt` 填带时区的 ISO 8601 时间。省略该字段即可立即投递。需要点开通知跳转页面时，再填写 `route` 和可选的页面 `parameters`。
 
-5. 打开 **listReminders → 试运行**。将同一开发者的 SK 填入请求头 `X-Developer-SK`，查询参数填写同一组 `agentId` 和 `accountId`。关闭「保存调试结果为工具使用示例」后运行，在 `items` 中用 `requestId` 找到上一步预约的提醒。
+5. 打开 **listReminders → 试运行**。将同一开发者的 SK 填入请求头 `developerSk`，查询参数填写同一组 `agentId` 和 `accountId`。关闭「保存调试结果为工具使用示例」后运行，在 `items` 中用 `requestId` 找到上一步预约的提醒。
 
-插件级鉴权选「无」。将预约节点的 `developerSk` 和查询节点的请求头 `X-Developer-SK` 绑定为私有配置，有密钥变量时直接引用该变量。对外分发的工作流模板将密钥值留空，由使用者填自己的 SK。
+插件级鉴权选「无」。预约和查询节点都将 `developerSk` 绑定到同一个私有密钥变量。预约通过 JSON 请求体传递，查询通过 HTTP 请求头传递。对外分发的工作流模板将密钥值留空，由使用者填自己的 SK。
 
 ## 按智能体或收件账号查询
+
+已有 HTTP 客户端仍可使用旧请求头 `X-Developer-SK`。在灵珠工作流中，查询节点应显示 `developerSk`。
 
 开发者在私有工作流中按 `agentId` 查询整个智能体，省略 `accountId`。要查询某一位收件人的通知，再传入该人的 `accountId`。在面向眼镜用户的工作流里，将 `accountId` 绑定到可信的当前会话；账号缺失时停止查询。整应用的查询入口仅供开发者使用。
 
 ```http
 GET /v2/lingzhu/reminders?agentId=YOUR_AGENT_ID&accountId=YOUR_ACCOUNT_ID
-X-Developer-SK: YOUR_ROKID_SK
+developerSk: YOUR_ROKID_SK
 ```
 
 `items` 包含排队中、已发送等所有状态的通知，最近创建的排在前面。每页默认 50 条，可以用 `limit` 调整为 1 到 100 条。若 `nextCursor` 非空，将它作为下一次查询的 `cursor`，同时沿用原有的 `agentId` 和收件人范围。读到空字符串即为最后一页。

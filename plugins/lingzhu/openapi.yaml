@@ -1,7 +1,7 @@
 openapi: 3.0.1
 info:
   title: 信风推送
-  version: '2.1.0'
+  version: '2.1.1'
   description: 为 Rokid 账号预约通知，按智能体或收件账号查询通知记录。
 servers:
   - url: https://tradewind.sengclaw.com
@@ -125,7 +125,7 @@ paths:
       summary: 查询智能体或指定账号的通知
       description: 按创建时间从新到旧返回所有投递状态的记录。开发者可查看整个智能体；面向用户的工作流须绑定当前账号。
       parameters:
-        - name: X-Developer-SK
+        - name: developerSk
           in: header
           required: true
           description: 智能体所属开发者的 Rokid SK。由开发者在私有节点中固定配置。

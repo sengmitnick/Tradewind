@@ -164,7 +164,10 @@ const tools = new Map([
 ])
 
 async function listReminders(ctx) {
-  const sk = ctx.req.headers['x-developer-sk']
+  const headers = ctx.req.headersDistinct
+  const credentials = new Set([...(headers.developersk ?? []), ...(headers['x-developer-sk'] ?? [])])
+  if (credentials.size > 1) fail(400, 'conflicting_developer_sk')
+  const [sk] = credentials
   if (!sk) fail(401, 'developer_sk_required')
   validated(sk, 4096)
   const params = ctx.url.searchParams
