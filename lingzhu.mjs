@@ -18,7 +18,8 @@ export async function initLingzhu(client, plugin) {
       token_hash TEXT NOT NULL, expires_at BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS lingzhu_tickets_expiry ON lingzhu_tickets(expires_at);
-    CREATE INDEX IF NOT EXISTS lingzhu_reminder_request ON notify_reminders(app_id,request_id)
+    CREATE INDEX IF NOT EXISTS lingzhu_reminder_request ON notify_reminders(app_id,request_id);
+    CREATE INDEX IF NOT EXISTS lingzhu_apps_by_agent ON apps(agent_id,owner_id)
   `)
 }
 
@@ -162,7 +163,69 @@ const tools = new Map([
   ['/v2/lingzhu/schedule', scheduleWithRequestId],
 ])
 
+async function listReminders(ctx) {
+  const sk = ctx.req.headers['x-developer-sk']
+  if (!sk) fail(401, 'developer_sk_required')
+  validated(sk, 4096)
+  const params = ctx.url.searchParams
+  for (const name of ['agentId', 'accountId', 'limit', 'cursor']) {
+    if (params.getAll(name).length > 1) fail(400, 'invalid_input')
+  }
+  if ([...params.keys()].some(name => /^(?:developerSk|x-developer-sk)$/i.test(name))) fail(400, 'credential_in_query')
+  const agentId = validated(params.get('agentId'), 128)
+  const accountId = params.has('accountId') ? validated(params.get('accountId')) : null
+  const limitText = params.get('limit') ?? '50'
+  if (!/^(?:[1-9]\d?|100)$/.test(limitText)) fail(400, 'invalid_limit')
+  const limit = Number(limitText)
+  const ownerId = 'lingzhu_' + keyFor(ctx.config.key, 'owner', sk)
+
+  // The signature binds each position to this credential, agent and recipient filter.
+  const sign = position => keyFor(ctx.config.key, 'list-cursor', ownerId, agentId, accountId, position)
+  let before = [null, null]
+  if (params.has('cursor')) {
+    const cursor = params.get('cursor')
+    const match = /^([A-Za-z0-9_-]{1,2048})\.([A-Za-z0-9_-]{43})$/.exec(cursor)
+    if (!match || !timingSafeEqual(Buffer.from(sign(match[1])), Buffer.from(match[2]))) fail(400, 'invalid_cursor')
+    before = JSON.parse(Buffer.from(match[1], 'base64url').toString())
+  }
+
+  // Plugin registrations already have an SK-derived owner. Console registrations
+  // predate the plugin, so match their encrypted credentials for this agent too.
+  const { rows: candidates } = await ctx.db.query(`SELECT sk_cipher FROM apps
+    WHERE agent_id=$1 AND (owner_id=$2 OR left(owner_id,8)<>'lingzhu_')`, [agentId, ownerId])
+  const credentialHash = createHash('sha256').update(sk).digest()
+  const ciphers = candidates.map(row => row.sk_cipher).filter(cipher =>
+    timingSafeEqual(credentialHash, createHash('sha256').update(ctx.open(cipher)).digest()))
+  // Recheck the ciphertext in the read itself so a rotated console SK loses access.
+  const { rows } = await ctx.db.query(`SELECT r.id,r.request_id AS "requestId",a.agent_id AS "agentId",
+      s.account_id AS "accountId",r.content,r.status,r.created_at,r.send_at
+    FROM apps a JOIN notify_reminders r ON r.app_id=a.id
+    JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
+    WHERE a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
+      AND ($3::text IS NULL OR s.account_id=$3)
+      AND ($4::bigint IS NULL OR (r.created_at,r.id)<($4::bigint,$5::text))
+    ORDER BY r.created_at DESC,r.id DESC LIMIT $6`,
+  [agentId, ciphers, accountId, ...before, limit + 1])
+  let nextCursor = ''
+  if (rows.length > limit) {
+    rows.pop()
+    const last = rows.at(-1)
+    const position = Buffer.from(JSON.stringify([last.created_at, last.id])).toString('base64url')
+    nextCursor = position + '.' + sign(position)
+  }
+  const items = rows.map(({ created_at, send_at, ...item }) => ({
+    ...item, createdAt: new Date(Number(created_at)).toISOString(), sendAt: new Date(Number(send_at)).toISOString(),
+  }))
+  ctx.json(200, { items, nextCursor })
+}
+
 export async function handleLingzhu(ctx) {
+  if (ctx.url.pathname === '/v2/lingzhu/reminders') {
+    if (!ctx.config.plugin) fail(404, 'not_found')
+    if (ctx.req.method !== 'GET') fail(405, 'method_not_allowed')
+    await listReminders(ctx)
+    return true
+  }
   const tool = tools.get(ctx.url.pathname)
   if (!tool) return false
   if (!ctx.config.plugin) fail(404, 'not_found')

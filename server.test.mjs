@@ -216,3 +216,74 @@ test('plugin-only HTTP deployment issues a request ID before confirmation and de
   assert.equal(sent[0].account_id, 'wearer')
   assert.deepEqual(sent[0].message, { agent_id: agentId, content: reminder.content })
 })
+
+test('GET reminders isolates developers and agents and paginates all or one account across delivery states', async t => {
+  const { db, databaseUrl } = await createTestDatabase(t)
+  const config = readConfig({ PUBLIC_ORIGIN: 'https://test.example', DATABASE_URL: databaseUrl,
+    CREDENTIAL_KEY: randomBytes(32).toString('base64') })
+  const service = await createService(config, { worker: false })
+  t.after(() => service.stop())
+  await new Promise(resolve => service.server.listen(0, '127.0.0.1', resolve))
+  const base = 'http://127.0.0.1:' + service.server.address().port + '/v2/lingzhu/'
+  const developer = 'list-test-developer', other = 'other-test-developer'
+  const agentId = 'list-demo'
+  const sendAt = '2099-01-01T10:00:00.000Z'
+  async function post(tool, body) {
+    const r = await fetch(base + tool, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) })
+    assert.equal(r.status, 200)
+    return r.json()
+  }
+  async function schedule(agentId, developerSk, accountId) {
+    const { requestId } = await post('prepare', { agentId })
+    return post('schedule', { agentId, developerSk, requestId, accountId, content: '回顾待办', sendAt })
+  }
+  async function list(params, sk = developer, expected = 200) {
+    const r = await fetch(base + 'reminders?' + new URLSearchParams(params),
+      { headers: sk ? { 'X-Developer-SK': sk } : {} })
+    assert.match(r.headers.get('Cache-Control') ?? '', /no-store/i)
+    assert.equal(r.status, expected)
+    return r.json()
+  }
+  const alice = await schedule(agentId, developer, 'alice')
+  const bob = await schedule(agentId, developer, 'bob')
+  const outside = await schedule(agentId, other, 'alice')
+  await schedule('different-agent', developer, 'alice')
+  const instant = Date.parse('2026-11-01T00:00:00Z')
+  await db.query('UPDATE notify_reminders SET created_at=$1', [instant])
+  await db.query("UPDATE notify_reminders SET status='sent' WHERE id=$1", [alice.id])
+
+  const all = await list({ agentId })
+  assert.equal(all.nextCursor, '')
+  assert.deepEqual(all.items.map(r => r.id).sort(), [alice.id, bob.id].sort())
+  const aliceItem = { id: alice.id, requestId: alice.requestId, agentId, accountId: 'alice',
+    content: '回顾待办', status: 'sent', createdAt: new Date(instant).toISOString(), sendAt }
+  assert.deepEqual(await list({ agentId, accountId: 'alice' }), { items: [aliceItem], nextCursor: '' })
+  assert.equal(all.items.find(r => r.id === bob.id).status, 'queued')
+  assert.deepEqual((await list({ agentId }, other)).items.map(r => r.id), [outside.id])
+  assert.deepEqual(await list({ agentId, accountId: 'nobody' }), { items: [], nextCursor: '' })
+
+  const first = await list({ agentId, limit: '1' })
+  assert.ok(first.nextCursor)
+  const second = await list({ agentId, limit: '1', cursor: first.nextCursor })
+  assert.equal(second.nextCursor, '')
+  assert.deepEqual([...first.items, ...second.items], all.items)
+  await list({ agentId, accountId: 'alice', cursor: first.nextCursor }, developer, 400)
+  await list({ agentId, cursor: first.nextCursor }, other, 400)
+  await list({ agentId }, '', 401)
+  await list({ agentId, developerSk: developer }, '', 401)
+  await list({ agentId, developerSk: developer }, developer, 400)
+  await list({ agentId, accountId: '' }, developer, 400)
+  await list({ agentId, limit: '101' }, developer, 400)
+  await list({ agentId, cursor: 'not-a-cursor' }, developer, 400)
+
+  // Console registrations have independent owner IDs and can rotate their encrypted SK.
+  await db.query("INSERT INTO users(id,subject,name) VALUES('console-owner','wx:test','Test')")
+  await db.query(`UPDATE apps SET owner_id='console-owner' WHERE id=(
+    SELECT app_id FROM notify_reminders WHERE id=$1)`, [outside.id])
+  assert.deepEqual((await list({ agentId }, other)).items.map(r => r.id), [outside.id])
+  await db.query("UPDATE apps SET sk_cipher=$1 WHERE owner_id='console-owner'",
+    [credentialVault(config.key).seal(developer)])
+  assert.deepEqual((await list({ agentId })).items.map(r => r.id).sort(), [alice.id, bob.id, outside.id].sort())
+  assert.deepEqual((await list({ agentId }, other)).items, [])
+})
