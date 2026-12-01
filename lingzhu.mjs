@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { withTransaction } from './database.mjs'
-import { enqueueReminder, fail, normalizeLingzhuAccountId, rateLimit, readObject, validated, verifyAccount } from './notify.mjs'
+import { enqueueReminder, fail, normalizeLingzhuAccountId, rateLimit, readObject, reminderSummary, validated, verifyAccount } from './notify.mjs'
 
 const minute = 60_000
 const ticketLifetime = 10 * minute
@@ -166,7 +166,52 @@ const tools = new Map([
   ['/v1/lingzhu/schedule', schedule],
   ['/v2/lingzhu/prepare', issueRequestId],
   ['/v2/lingzhu/schedule', scheduleWithRequestId],
+  ['/v2/lingzhu/cancel', cancelReminder],
 ])
+
+const reminderStatuses = new Set(['queued', 'sending', 'sent', 'opened', 'failed', 'uncertain', 'cancelled'])
+const canCancelSql = "(r.status='queued' AND r.unknown_delivery=0)"
+
+async function reminderScope(ctx, db, agentId, sk, accountId) {
+  const ownerId = 'lingzhu_' + keyFor(ctx.config.key, 'owner', sk)
+  const canonical = accountId === null ? null : normalizeLingzhuAccountId(accountId)
+  const accountIds = canonical === null ? null : [canonical, JSON.stringify(canonical)]
+  // Plugin registrations already have an SK-derived owner. Console registrations
+  // predate the plugin, so match their encrypted credentials for this agent too.
+  const { rows: candidates } = await db.query(`SELECT sk_cipher FROM apps
+    WHERE agent_id=$1 AND (owner_id=$2 OR left(owner_id,8)<>'lingzhu_')`, [agentId, ownerId])
+  const credentialHash = createHash('sha256').update(sk).digest()
+  const ciphers = candidates.map(row => row.sk_cipher).filter(cipher =>
+    timingSafeEqual(credentialHash, createHash('sha256').update(ctx.open(cipher)).digest()))
+  return { ownerId, filters: [agentId, ciphers, accountId, ownerId, accountIds] }
+}
+
+// Both operations recheck the ciphertext in the data query to respect key rotation.
+// Only v2 plugin rows accept the historical JSON-encoded alias for the recipient.
+const scopedRemindersSql = `FROM apps a JOIN notify_reminders r ON r.app_id=a.id
+  JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
+  WHERE r.debug_source_id IS NULL AND a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
+    AND (a.owner_id=$4 OR left(a.owner_id,8)<>'lingzhu_')
+    AND ($3::text IS NULL OR s.account_id=$3 OR
+      (a.owner_id=$4 AND starts_with(r.request_id,'tw2.') AND s.account_id=ANY($5::text[])))`
+
+async function cancelReminder(ctx, agentId, data) {
+  const id = validated(data.id)
+  const sk = validated(data.developerSk, 4096)
+  if (data.accountId == null) fail(400, 'invalid_account_id')
+  const reminder = await withTransaction(ctx.db, async client => {
+    const { filters } = await reminderScope(ctx, client, agentId, sk, data.accountId)
+    const { rows: [row] } = await client.query(`
+      SELECT r.id,r.status,r.send_at,${canCancelSql} AS "canCancel"
+      ${scopedRemindersSql} AND r.id=$6 FOR UPDATE OF r FOR SHARE OF a`, [...filters, id])
+    if (!row) fail(404, 'reminder_not_found')
+    if (row.status === 'cancelled') return row
+    if (!row.canCancel) fail(409, 'cannot_cancel')
+    await client.query("UPDATE notify_reminders SET status='cancelled',lease=NULL,lease_until=NULL WHERE id=$1", [id])
+    return { ...row, status: 'cancelled' }
+  })
+  ctx.json(200, reminderSummary(reminder))
+}
 
 async function listReminders(ctx) {
   const headers = ctx.req.headersDistinct
@@ -176,21 +221,23 @@ async function listReminders(ctx) {
   if (!sk) fail(401, 'developer_sk_required')
   validated(sk, 4096)
   const params = ctx.url.searchParams
-  for (const name of ['agentId', 'accountId', 'limit', 'cursor']) {
+  for (const name of ['agentId', 'accountId', 'status', 'limit', 'cursor']) {
     if (params.getAll(name).length > 1) fail(400, 'invalid_input')
   }
   if ([...params.keys()].some(name => /^(?:developerSk|x-developer-sk)$/i.test(name))) fail(400, 'credential_in_query')
   const agentId = validated(params.get('agentId'), 128)
   const accountId = params.get('accountId')
-  const canonical = accountId === null ? null : normalizeLingzhuAccountId(accountId)
-  const accountIds = canonical === null ? null : [canonical, JSON.stringify(canonical)]
+  const status = params.get('status') || null
+  if (status !== null && !reminderStatuses.has(status)) fail(400, 'invalid_status')
   const limitText = params.get('limit') ?? '50'
   if (!/^(?:[1-9]\d?|100)$/.test(limitText)) fail(400, 'invalid_limit')
   const limit = Number(limitText)
-  const ownerId = 'lingzhu_' + keyFor(ctx.config.key, 'owner', sk)
+  const { ownerId, filters } = await reminderScope(ctx, ctx.db, agentId, sk, accountId)
 
-  // The signature binds each position to this credential, agent and recipient filter.
-  const sign = position => keyFor(ctx.config.key, 'list-cursor', ownerId, agentId, accountId, position)
+  // Unfiltered requests keep the original signature so previously issued cursors remain valid.
+  const cursorScope = [ownerId, agentId, accountId]
+  if (status !== null) cursorScope.push(status)
+  const sign = position => keyFor(ctx.config.key, 'list-cursor', ...cursorScope, position)
   let before = [null, null]
   if (params.has('cursor')) {
     const cursor = params.get('cursor')
@@ -199,25 +246,13 @@ async function listReminders(ctx) {
     before = JSON.parse(Buffer.from(match[1], 'base64url').toString())
   }
 
-  // Plugin registrations already have an SK-derived owner. Console registrations
-  // predate the plugin, so match their encrypted credentials for this agent too.
-  const { rows: candidates } = await ctx.db.query(`SELECT sk_cipher FROM apps
-    WHERE agent_id=$1 AND (owner_id=$2 OR left(owner_id,8)<>'lingzhu_')`, [agentId, ownerId])
-  const credentialHash = createHash('sha256').update(sk).digest()
-  const ciphers = candidates.map(row => row.sk_cipher).filter(cipher =>
-    timingSafeEqual(credentialHash, createHash('sha256').update(ctx.open(cipher)).digest()))
-  // Recheck the ciphertext in the read itself so a rotated console SK loses access.
   const { rows } = await ctx.db.query(`SELECT r.id,r.request_id AS "requestId",a.agent_id AS "agentId",
-      s.account_id AS "accountId",a.owner_id=$7 AND starts_with(r.request_id,'tw2.') AS plugin_v2,
-      r.content,r.status,r.created_at,r.send_at
-    FROM apps a JOIN notify_reminders r ON r.app_id=a.id
-    JOIN notify_subscriptions s ON s.id=r.subscription_id AND s.app_id=r.app_id
-    WHERE r.debug_source_id IS NULL AND a.agent_id=$1 AND a.sk_cipher=ANY($2::text[])
-      AND ($3::text IS NULL OR s.account_id=$3 OR
-        (a.owner_id=$7 AND starts_with(r.request_id,'tw2.') AND s.account_id=ANY($8::text[])))
-      AND ($4::bigint IS NULL OR (r.created_at,r.id)<($4::bigint,$5::text))
-    ORDER BY r.created_at DESC,r.id DESC LIMIT $6`,
-  [agentId, ciphers, accountId, ...before, limit + 1, ownerId, accountIds])
+      s.account_id AS "accountId",a.owner_id=$4 AND starts_with(r.request_id,'tw2.') AS plugin_v2,
+      r.content,r.status,r.created_at,r.send_at,${canCancelSql} AS "canCancel"
+    ${scopedRemindersSql} AND ($6::text IS NULL OR r.status=$6)
+      AND ($7::bigint IS NULL OR (r.created_at,r.id)<($7::bigint,$8::text))
+    ORDER BY r.created_at DESC,r.id DESC LIMIT $9`,
+  [...filters, status, ...before, limit + 1])
   let nextCursor = ''
   if (rows.length > limit) {
     rows.pop()

@@ -1,12 +1,13 @@
 # 在灵珠使用信风推送
 
-信风推送提供领号、预约、查询三个工具。创建待办时可以先领取请求 ID。用户在应用里确认提醒后，再用这个 ID 预约通知。查询可独立调用。开发者在自己的灵珠工作流中配置 AIUI 智能体 ID 和 Rokid SK，眼镜用户无需登录信风或微信。
+信风推送提供领号、预约、查询和取消四个工具。创建待办时可以先领取请求 ID，用户确认提醒后再用这个 ID 预约通知。用户随时可以查出自己的待发送提醒，选中一条取消。开发者在自己的灵珠工作流中配置 AIUI 智能体 ID 和 Rokid SK，眼镜用户无需登录信风或微信。
 
 | 灵珠工具 | 开发者配置 | 本次调用的输入 | 成功返回 |
 | --- | --- | --- | --- |
 | `prepareReminder` 领取请求 ID | `agentId` | 可选 `operationId` | `requestId` |
 | `scheduleReminder` 预约通知 | 同一 `agentId`、所属开发者的 `developerSk` | `requestId`、`accountId`、`content`；可选 `sendAt`、`route`、`parameters` | `id`、`status`、`sendAt`、`requestId` |
-| `listReminders` 查询通知 | `agentId`、私有请求头 `developerSk` | 可选 `accountId`、`limit`、`cursor` | `items`、`nextCursor` |
+| `listReminders` 查询通知 | `agentId`、私有请求头 `developerSk` | 可选 `accountId`、`status`、`limit`、`cursor` | `items`、`nextCursor` |
+| `cancelReminder` 取消通知 | `agentId`、`developerSk` | 当前会话的 `accountId`、用户选中通知的 `id` | `id`、`status`、`sendAt` |
 
 ## 导入和试运行
 
@@ -20,7 +21,7 @@
 
 工作流可直接引用 `get_account_info.accountId`。预约和查询工具都支持原始账号 ID，也兼容灵珠多包一层 JSON 双引号的字符串，并保留 ID 的大小写。空账号、引号残缺或重复包裹会返回 `400 invalid_account_id`。同一预约用两种写法重试时复用原通知 ID。
 
-插件级鉴权选「无」。预约和查询节点都将 `developerSk` 绑定到同一个私有密钥变量。预约通过 JSON 请求体传递，查询通过 HTTP 请求头传递。对外分发的工作流模板将密钥值留空，由使用者填自己的 SK。
+插件级鉴权选「无」。预约、查询和取消节点都将 `developerSk` 绑定到同一个私有密钥变量。预约和取消通过 JSON 请求体传递，查询通过 HTTP 请求头传递。对外分发的工作流模板将密钥值留空，由使用者填自己的 SK。
 
 ## 按智能体或收件账号查询
 
@@ -29,11 +30,38 @@
 开发者在私有工作流中按 `agentId` 查询整个智能体，省略 `accountId`。要查询某一位收件人的通知，再传入该人的 `accountId`。在面向眼镜用户的工作流里，将 `accountId` 绑定到可信的当前会话；账号缺失时停止查询。整应用的查询入口仅供开发者使用。
 
 ```http
-GET /v2/lingzhu/reminders?agentId=YOUR_AGENT_ID&accountId=YOUR_ACCOUNT_ID
+GET /v2/lingzhu/reminders?agentId=YOUR_AGENT_ID&accountId=YOUR_ACCOUNT_ID&status=queued
 developerSk: YOUR_ROKID_SK
 ```
 
-`items` 包含排队中、已发送等所有状态的通知，最近创建的排在前面。每页默认 50 条，可以用 `limit` 调整为 1 到 100 条。若 `nextCursor` 非空，将它作为下一次查询的 `cursor`，同时沿用原有的 `agentId` 和收件人范围。读到空字符串即为最后一页。
+`status` 留空或省略时返回所有状态，也可以指定其中一个值。
+
+| `status` | 含义 |
+| --- | --- |
+| `queued` | 待发送，包括排队等待重试的通知 |
+| `sending` | 正在投递 |
+| `sent` | Rokid 云端已受理 |
+| `opened` | 用户已打开通知 |
+| `failed` | 投递失败 |
+| `uncertain` | 投递结果待确认 |
+| `cancelled` | 已取消 |
+
+`items` 按创建时间从新到旧排列。每页默认 50 条，可以用 `limit` 调整为 1 到 100 条。若 `nextCursor` 非空，将它作为下一次查询的 `cursor`，同时沿用原有的智能体、收件人和状态筛选条件。读到空字符串即为最后一页。
+
+## 从待发送列表取消一条提醒
+
+1. 用户说“看看还有哪些提醒没发”时，调用 `listReminders`，将 `accountId` 绑定到当前会话，将 `status` 固定为 `queued`。展示每条通知的 `content` 和 `sendAt`，保留对应的 `id`。
+2. 对 `canCancel` 为 `true` 的提醒提供取消操作。明确投递失败、正在排队重试的提醒仍可取消。之前的投递结果不明时，`canCancel` 为 `false`。
+3. 用户选中并确认后，调用 `cancelReminder`，传入同一智能体、当前账号和选中项的 `id`。返回 `status: cancelled` 即表示已取消。重复取消返回同一结果。
+
+```http
+POST /v2/lingzhu/cancel
+Content-Type: application/json
+
+{"agentId":"YOUR_AGENT_ID","developerSk":"YOUR_ROKID_SK","accountId":"YOUR_ACCOUNT_ID","id":"SELECTED_REMINDER_ID"}
+```
+
+若用户选择后投递已开始，取消会返回 `409 cannot_cancel`。重新查询列表并显示最新状态即可。若返回 404，请核对账号、智能体和所选通知 ID。
 
 ## 接到信风待办
 

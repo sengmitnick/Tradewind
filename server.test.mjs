@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createTestDatabase } from './test-support/postgres.mjs'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createService, readConfig } from './server.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { createNotifyClient } from './sdk/notify.js'
+import { enqueueAdminDebug } from './admin-queue.mjs'
 
 test('HTTP workflow from developer login through a queued reminder, restart, open and unsubscribe', async t => {
   const { databaseUrl } = await createTestDatabase(t)
@@ -221,26 +222,26 @@ test('plugin-only HTTP deployment issues a request ID before confirmation and de
   assert.deepEqual(sent[0].message, { agent_id: agentId, content: reminder.content })
 })
 
-test('GET reminders isolates developers and agents and paginates all or one account across delivery states', async t => {
+async function startLingzhuHttp(t, fetchImpl) {
   const { db, databaseUrl } = await createTestDatabase(t)
   const config = readConfig({ PUBLIC_ORIGIN: 'https://test.example', DATABASE_URL: databaseUrl,
     CREDENTIAL_KEY: randomBytes(32).toString('base64') })
-  const service = await createService(config, { worker: false })
+  const service = await createService(config, { worker: false, fetchImpl })
   t.after(() => service.stop())
   await new Promise(resolve => service.server.listen(0, '127.0.0.1', resolve))
   const base = 'http://127.0.0.1:' + service.server.address().port + '/v2/lingzhu/'
   const developer = 'list-test-developer', other = 'other-test-developer'
   const agentId = 'list-demo'
   const sendAt = '2099-01-01T10:00:00.000Z'
-  async function post(tool, body) {
+  async function post(tool, body, expected = 200) {
     const r = await fetch(base + tool, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body) })
-    assert.equal(r.status, 200)
+    assert.equal(r.status, expected)
     return r.json()
   }
-  async function schedule(agentId, developerSk, accountId) {
+  async function schedule(agentId, developerSk, accountId, deliveryTime = sendAt) {
     const { requestId } = await post('prepare', { agentId })
-    return post('schedule', { agentId, developerSk, requestId, accountId, content: '回顾待办', sendAt })
+    return post('schedule', { agentId, developerSk, requestId, accountId, content: '回顾待办', sendAt: deliveryTime })
   }
   async function list(params, headers = { developerSk: developer }, expected = 200) {
     const r = await fetch(base + 'reminders?' + new URLSearchParams(params),
@@ -249,6 +250,11 @@ test('GET reminders isolates developers and agents and paginates all or one acco
     assert.equal(r.status, expected)
     return r.json()
   }
+  return { db, service, config, post, schedule, list, agentId, developer, other, sendAt }
+}
+
+test('GET reminders isolates developers and agents and paginates all or one account across delivery states', async t => {
+  const { db, config, schedule, list, agentId, developer, other, sendAt } = await startLingzhuHttp(t)
   const alice = await schedule(agentId, developer, 'alice')
   const bob = await schedule(agentId, developer, 'bob')
   const outside = await schedule(agentId, other, 'alice')
@@ -265,9 +271,12 @@ test('GET reminders isolates developers and agents and paginates all or one acco
   assert.equal(all.nextCursor, '')
   assert.deepEqual(all.items.map(r => r.id).sort(), [alice.id, bob.id].sort())
   const aliceItem = { id: alice.id, requestId: alice.requestId, agentId, accountId: 'alice',
-    content: '回顾待办', status: 'sent', createdAt: new Date(instant).toISOString(), sendAt }
+    content: '回顾待办', status: 'sent', canCancel: false, createdAt: new Date(instant).toISOString(), sendAt }
   assert.deepEqual(await list({ agentId, accountId: 'alice' }), { items: [aliceItem], nextCursor: '' })
   assert.equal(all.items.find(r => r.id === bob.id).status, 'queued')
+  assert.equal(all.items.find(r => r.id === bob.id).canCancel, true)
+  assert.deepEqual(await list({ agentId, status: 'sent' }), { items: [aliceItem], nextCursor: '' })
+  assert.deepEqual((await list({ agentId, status: 'queued', accountId: 'alice' })).items, [])
   assert.deepEqual((await list({ agentId }, { developerSk: other })).items.map(r => r.id), [outside.id])
   assert.deepEqual(await list({ agentId, accountId: 'nobody' }), { items: [], nextCursor: '' })
 
@@ -276,6 +285,8 @@ test('GET reminders isolates developers and agents and paginates all or one acco
   const second = await list({ agentId, limit: '1', cursor: first.nextCursor })
   assert.equal(second.nextCursor, '')
   assert.deepEqual([...first.items, ...second.items], all.items)
+  await list({ agentId, status: 'queued', cursor: first.nextCursor }, { developerSk: developer }, 400)
+  await list({ agentId, status: 'unknown-status' }, { developerSk: developer }, 400)
   await list({ agentId, accountId: 'alice', cursor: first.nextCursor }, { developerSk: developer }, 400)
   await list({ agentId, cursor: first.nextCursor }, { developerSk: other }, 400)
   await list({ agentId }, {}, 401)
@@ -294,4 +305,72 @@ test('GET reminders isolates developers and agents and paginates all or one acco
     [credentialVault(config.key).seal(developer)])
   assert.deepEqual((await list({ agentId })).items.map(r => r.id).sort(), [alice.id, bob.id, outside.id].sort())
   assert.deepEqual((await list({ agentId }, { developerSk: other })).items, [])
+})
+
+test('cancel matches the original user, agent and developer, hides debug copies and safely replays', async t => {
+  const { db, service, list, post, schedule, agentId, developer, sendAt } = await startLingzhuHttp(t, () => {
+    assert.fail('a cancelled reminder must never reach the provider')
+  })
+  const reminder = await schedule(agentId, developer, 'alice')
+  const input = { agentId, developerSk: developer, accountId: 'alice', id: reminder.id }
+  const cancel = (changes = {}, expected = 200) => post('cancel', { ...input, ...changes }, expected)
+  const notFound = { error: 'reminder_not_found' }
+  for (const changes of [{ accountId: 'bob' }, { developerSk: 'other-sk' }, { agentId: 'other-agent' }, { id: randomUUID() }]) {
+    assert.deepEqual(await cancel(changes, 404), notFound)
+  }
+  await cancel({ accountId: undefined }, 400)
+  await cancel({ accountId: '' }, 400)
+  await cancel({ accountId: '""' }, 400)
+  await cancel({ developerSk: undefined }, 400)
+
+  const debug = await enqueueAdminDebug({ db, body: async () => ({ requestId: randomUUID(), content: '演示复送' }) }, input.id)
+  assert.deepEqual(await cancel({ id: debug.reminder.id }, 404), notFound)
+  // Keep the independently submitted debug copy out of the worker verification below.
+  await db.query('UPDATE notify_reminders SET next_at=$1 WHERE id=$2', [Date.parse(sendAt), debug.reminder.id])
+  await db.query("UPDATE notify_subscriptions SET account_id=$1 WHERE account_id='alice'", [JSON.stringify('alice')])
+  await db.query('UPDATE notify_reminders SET next_at=0,attempts=1 WHERE id=$1', [input.id])
+  const listed = await list({ agentId, status: 'queued', accountId: 'alice' })
+  assert.deepEqual(listed.items.map(r => [r.id, r.canCancel]), [[input.id, true]])
+  const result = { id: input.id, status: 'cancelled', sendAt }
+  assert.deepEqual(await Promise.all([cancel(), cancel({ accountId: JSON.stringify('alice') })]), [result, result])
+  assert.deepEqual(await cancel(), result)
+  assert.equal(await service.tick(), 0)
+  assert.deepEqual((await list({ agentId, status: 'queued' })).items, [])
+  const cancelled = await list({ agentId, status: 'cancelled', accountId: 'alice' })
+  assert.deepEqual(cancelled.items.map(r => [r.id, r.canCancel]), [[input.id, false]])
+})
+
+test('cancellation rejects a claimed send, completed sends and ambiguous pending retries', async t => {
+  const sending = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const { db, service, list, post, schedule, agentId, developer } = await startLingzhuHttp(t, async () => {
+    sending.resolve()
+    await release.promise
+    return Response.json({ code: 1, data: { success: true } })
+  })
+  const immediate = await schedule(agentId, developer, 'alice', new Date().toISOString())
+  const ambiguous = await schedule(agentId, developer, 'alice')
+  const pending = await schedule(agentId, developer, 'bob')
+  await db.query('UPDATE notify_reminders SET attempts=1,unknown_delivery=1 WHERE id=$1', [ambiguous.id])
+  const cancel = id => post('cancel', { agentId, developerSk: developer, accountId: 'alice', id }, 409)
+  const delivery = service.tick()
+  try {
+    await Promise.race([sending.promise, delivery.then(() => assert.fail('worker did not claim the due reminder'))])
+    assert.deepEqual((await list({ agentId, status: 'sending' })).items.map(r => [r.id, r.canCancel]), [[immediate.id, false]])
+    assert.deepEqual(await cancel(immediate.id), { error: 'cannot_cancel' })
+    const first = await list({ agentId, status: 'queued', limit: '1' })
+    assert.ok(first.nextCursor)
+    await list({ agentId, cursor: first.nextCursor }, { developerSk: developer }, 400)
+    const second = await list({ agentId, status: 'queued', cursor: first.nextCursor, limit: '1' })
+    assert.equal(second.nextCursor, '')
+    const items = [...first.items, ...second.items]
+    assert.deepEqual(items.map(r => r.id).sort(), [pending.id, ambiguous.id].sort())
+    assert.equal(items.find(r => r.id === ambiguous.id).canCancel, false)
+    assert.deepEqual(await cancel(ambiguous.id), { error: 'cannot_cancel' })
+  } finally {
+    release.resolve()
+    await delivery
+  }
+  assert.deepEqual(await cancel(immediate.id), { error: 'cannot_cancel' })
+  assert.deepEqual((await list({ agentId, status: 'sent' })).items.map(r => r.id), [immediate.id])
 })

@@ -209,7 +209,7 @@ async function authenticated(client, req, app) {
   return subscription
 }
 
-function summary(row) {
+export function reminderSummary(row) {
   return { id: row.id, status: row.status, sendAt: new Date(Number(row.send_at)).toISOString() }
 }
 
@@ -251,7 +251,7 @@ export async function enqueueReminder(ctx, app, data, authorize) {
     created = true
     return { id, status: 'queued', send_at: sendAt }
   })
-  return { created, reminder: summary(row) }
+  return { created, reminder: reminderSummary(row) }
 }
 
 async function createReminder(ctx, app) {
@@ -282,7 +282,7 @@ async function changeReminder(ctx, app, id, action) {
     await client.query('UPDATE notify_reminders SET status=$1,lease=NULL,lease_until=NULL WHERE id=$2', [status, id])
     return { ...row, status }
   })
-  ctx.json(200, summary(row))
+  ctx.json(200, reminderSummary(row))
 }
 
 async function unsubscribe(ctx, app) {

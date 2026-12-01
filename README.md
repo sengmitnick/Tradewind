@@ -8,7 +8,7 @@
 
 灵珠插件无需微信登录。第一步用 AIUI 智能体 ID 领取 `requestId`，可以在用户确认前调用。用户在待办应用中确认提醒后，第二步才提交当前 Rokid 账号 ID、文案和发送时间。开发者将 Rokid SK 配置在自己的预约节点中。同一条待办重试时使用原 `requestId`。
 
-`listReminders` 可随时查询通知。开发者在私有查询节点配置 `developerSk` 请求头，传 `agentId` 查看整个智能体，另传 `accountId` 查看指定收件人的通知和投递状态。
+`listReminders` 可随时查询通知。开发者在私有查询节点配置 `developerSk` 请求头，传 `agentId` 查看整个智能体。用户查看自己的待发送提醒时，将 `accountId` 绑定到当前账号，并传 `status=queued`。用户从列表选中一条 `canCancel` 为 `true` 的提醒并确认后，将该条的 `id` 传给 `cancelReminder`。返回 `cancelled` 表示取消成功。
 
 ## 启动
 
