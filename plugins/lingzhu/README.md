@@ -10,6 +10,8 @@
 
 ## 从工作流调用市场工具
 
+仓库中的插件导入包版本为 `3.0.0`。在灵珠插件编辑器中，左栏填写清单 JSON，右栏填写 OpenAPI YAML。导入后可在工作流中选择下列四个工具。[清单 JSON](ai_plugin.json) · [OpenAPI YAML](openapi.yaml)
+
 | 场景 | 在画布上添加的「信风推送」工具 | 接线 |
 | --- | --- | --- |
 | 领取编号 | `prepareReminder` | 传入 AIUI 应用的 `agentId` 和本次预约的 `operationId`，保存返回的 `requestId`。 |

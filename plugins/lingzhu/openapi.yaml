@@ -1,57 +1,11 @@
 openapi: 3.0.1
 info:
   title: 信风推送
-  version: '2.3.0'
+  version: '3.0.0'
   description: 为 Rokid 账号预约通知，按收件账号和投递状态查询记录，取消待发送提醒。
 servers:
   - url: https://tradewind.sengclaw.com
 paths:
-  /v2/lingzhu/workflow:
-    post:
-      operationId: invokeReminderWorkflow
-      summary: 处理来自信风提醒 AIUI 的工作流请求
-      description: 将开始节点的 USER_INPUT 原样传入，账号取自 get_account_info，开发者参数在私有节点固定配置。此工具一次执行一个操作，返回可直接绑定到结束节点的文本。
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [question, accountId, agentId, developerSk]
-              properties:
-                question:
-                  type: string
-                  description: 绑定开始节点的 USER_INPUT。信风提醒应用传入协议探针或含 op 的 JSON 字符串。
-                accountId:
-                  type: string
-                  description: 绑定灵珠 get_account_info 返回的当前账号 ID。
-                agentId:
-                  type: string
-                  description: 私有配置，填写接收通知的 AIUI 智能体 ID。
-                developerSk:
-                  type: string
-                  description: 私有配置，填写该 AIUI 智能体所属开发者的 Rokid SK。
-      responses:
-        '200':
-          description: reply 中包含固定标记、换行及 JSON 序列化的结果或业务错误。
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [reply]
-                properties:
-                  reply:
-                    type: string
-                    description: 结束节点以返回文本原样输出此字段并开启流式输出。
-        default:
-          description: 请求格式、服务配置或基础设施异常。
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  error:
-                    type: string
   /v2/lingzhu/prepare:
     post:
       operationId: prepareReminder
@@ -72,7 +26,7 @@ paths:
                 operationId:
                   type: string
                   maxLength: 128
-                  description: 应用保存的本次待办唯一标识。同一智能体以同一个 operationId 重试可取回原 requestId。省略时每次领取新 ID。
+                  description: 应用为本次预约保存的唯一标识。同一智能体以同一个 operationId 重试可取回原 requestId。省略时每次领取新 ID。
       responses:
         '200':
           description: 成功领取请求 ID。

@@ -190,6 +190,11 @@ test('plugin-only HTTP deployment issues a request ID before confirmation and de
   assert.equal(Buffer.from(await logo.arrayBuffer()).subarray(1, 4).toString(), 'PNG')
   const definition = await (await fetch(origin + '/plugins/lingzhu/openapi.yaml')).text()
   assert.ok(definition.split('\n').includes('  - url: ' + env.PUBLIC_ORIGIN))
+  const publicTools = ['cancelReminder', 'listReminders', 'prepareReminder', 'scheduleReminder']
+  const declaredTools = [...definition.matchAll(/^\s+operationId: (\w+)$/gm)].map(match => match[1])
+  assert.deepEqual(declaredTools.sort(), publicTools)
+  for (const tool of publicTools) assert.ok(manifest.description_for_model.includes(tool))
+  assert.doesNotMatch(manifest.description_for_model, /invokeReminderWorkflow/)
   assert.match(definition, /developerSk:\n\s+type: string\b/)
   assert.match(definition, /- name: developerSk\n\s+in: header\n\s+required: true/)
   for (const [, name] of definition.matchAll(/^\s*- name: (.+)$/gm)) {
