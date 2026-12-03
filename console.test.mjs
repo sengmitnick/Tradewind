@@ -93,7 +93,7 @@ test('OAuth state must originate from the same browser, expires and is single-us
   assert.equal(calls.length, 0)
   const callback = await user('GET', path)
   assert.equal(callback.status, 303)
-  assert.equal(callback.headers.Location, '/')
+  assert.equal(callback.headers.Location, '/#console')
   assert.equal((await user('GET', path, undefined, { cookie: rawCookie })).status, 400)
   assert.equal(calls.length, 2)
   assert.equal((await db.query('SELECT count(*)::int AS n FROM oauth_states')).rows[0].n, 0)

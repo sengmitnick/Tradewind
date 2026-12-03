@@ -16,23 +16,14 @@
     <div class="bar">
       <a class="brand" href="/"><img src="/brand/tradewind-push.svg" width="36" height="36" alt="">信风推送</a>
       <nav class="nav" aria-label="平台导航">
-        <a href="/">开发者控制台</a>
-        <button id="logout" type="button" hidden>退出管理</button>
+        <a href="/">官网首页</a>
+        <form action="/admin/logout" method="post"><button type="submit">退出管理</button></form>
       </nav>
     </div>
   </header>
   <main id="main" class="wrap workspace">
     <h1>运营后台</h1>
-    <form id="login" class="panel admin-login" autocomplete="off">
-      <label class="field" for="token">管理员令牌
-        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-      </label>
-      <p class="note">使用部署时设置的 ADMIN_TOKEN 进入管理后台。</p>
-      <div class="actions"><button class="button primary" id="enter" type="submit">进入后台</button></div>
-      <p id="login-result" class="error" role="status"></p>
-    </form>
-
-    <section id="dashboard" class="panel queue-panel" aria-label="运营数据" hidden>
+    <section id="dashboard" class="panel queue-panel" aria-label="运营数据">
       <div class="queue-tools">
         <div class="queue-views" aria-label="运营视图" role="group">
           <button type="button" id="pending" aria-pressed="true">待投递队列</button>

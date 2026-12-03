@@ -58,7 +58,7 @@ function cookieName(ctx, key) {
   return (secure ? '__Host-aiui_' : 'aiui_') + key
 }
 
-function readCookie(ctx, key) {
+export function readCookie(ctx, key) {
   const prefix = cookieName(ctx, key) + '='
   const parts = (ctx.req.headers.cookie || '').split(';').map((x) => x.trim())
   const matches = parts.filter((x) => x.startsWith(prefix))
@@ -67,11 +67,11 @@ function readCookie(ctx, key) {
   return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : ''
 }
 
-function setCookie(ctx, key, value, seconds) {
+export function setCookie(ctx, key, value, seconds, sameSite = 'Lax') {
   const name = cookieName(ctx, key)
   const secure = name.startsWith('__Host-') ? '; Secure' : ''
   ctx.res.appendHeader('Set-Cookie',
-    name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + seconds + secure)
+    name + '=' + value + '; Path=/; HttpOnly; SameSite=' + sameSite + '; Max-Age=' + seconds + secure)
 }
 
 export async function currentUser(ctx) {
@@ -170,14 +170,13 @@ async function finishWechat(ctx) {
     return send(ctx, 502, { error: '微信登录失败，请重新扫码' })
   }
   await startSession(ctx, 'wechat:' + config.wechatId + ':' + openid, name)
-  return redirect(ctx, '/')
+  return redirect(ctx, '/#console')
 }
 
 async function getConsole(ctx, user) {
   const { db, config } = ctx
   const capabilities = {
     pluginReady: Boolean(config.plugin), demo: localDemo(ctx), maxApps: null,
-    adminEnabled: Boolean(config.adminToken),
     wechatReady: Boolean(!config.demo && config.wechatId && config.wechatSecret),
   }
   if (!user) {

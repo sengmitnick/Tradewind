@@ -52,9 +52,52 @@ async function fixture(t, { token = operator, upstreamStatus = 200 } = {}) {
 test('admin page and APIs are disabled without an operator token', async t => {
   const { base, api, queue, debug } = await fixture(t, { token: '' })
   assert.equal((await fetch(base + '/admin')).status, 404)
+  assert.equal((await fetch(base + '/admin/login')).status, 404)
   assert.equal((await queue('pending')).status, 404)
   assert.equal((await api('/api/admin/usage')).status, 404)
   assert.equal((await debug(randomUUID(), { requestId: randomUUID(), content: '测试' })).status, 404)
+})
+
+test('operator pages stay private and the browser session can be closed', async t => {
+  const { base } = await fixture(t)
+  const paths = ['/admin', '/admin/', '/admin.js', '/admin.css']
+  for (const path of paths) {
+    const anonymous = await fetch(base + path)
+    assert.equal(anonymous.status, 404)
+    assert.deepEqual(await anonymous.json(), { error: 'not_found' })
+  }
+  const state = await (await fetch(base + '/api/console')).json()
+  assert.equal(Object.hasOwn(state, 'adminEnabled'), false)
+  const login = await fetch(base + '/admin/login')
+  assert.equal(login.status, 200)
+  assert.equal(login.headers.get('x-robots-tag'), 'noindex')
+  async function signIn(token, source = origin) {
+    return fetch(base + '/admin/login', { method: 'POST', headers: { Origin: source },
+      body: new URLSearchParams({ token }), redirect: 'manual' })
+  }
+  assert.equal((await signIn(operator, 'https://another.test')).status, 403)
+  const denied = await signIn('invalid')
+  assert.equal(denied.status, 401)
+  assert.equal(denied.headers.has('set-cookie'), false)
+  const allowed = await signIn(operator)
+  assert.equal(allowed.status, 303)
+  assert.equal(allowed.headers.get('location'), '/admin')
+  const setCookie = allowed.headers.get('set-cookie')
+  assert.match(setCookie, /HttpOnly; SameSite=Strict;/)
+  assert.match(setCookie, /; Secure/)
+  assert.ok(!setCookie.includes(operator))
+  const Cookie = setCookie.split(';')[0]
+  for (const path of [...paths, '/api/admin/usage']) {
+    assert.equal((await fetch(base + path, { headers: { Cookie } })).status, 200)
+  }
+  const write = await fetch(base + '/api/admin/queue/' + randomUUID() + '/debug',
+    { method: 'POST', headers: { Cookie, 'Content-Type': 'application/json' }, body: '{}' })
+  assert.equal(write.status, 403)
+  const logout = await fetch(base + '/admin/logout', { method: 'POST', redirect: 'manual', headers: { Origin: origin, Cookie } })
+  assert.equal(logout.status, 303)
+  assert.match(logout.headers.get('set-cookie'), /Max-Age=0/)
+  assert.equal((await fetch(base + '/admin', { headers: { Cookie } })).status, 404)
+  assert.equal((await fetch(base + '/api/admin/usage', { headers: { Cookie } })).status, 401)
 })
 
 test('admin queue requires operator authorization, rejects cross-origin writes and paginates safe records', async t => {

@@ -9,7 +9,6 @@ const statusNames = {
   cancelled: '已取消', failed: '投递失败', uncertain: '受理待确认',
 }
 const messages = {
-  admin_unauthorized: '管理员令牌无效，请重新输入。',
   forbidden_origin: '请求来源不匹配，请从服务的正式地址打开管理后台。',
   source_not_found: '来源预约已不存在，请刷新队列。',
   source_inactive: '原预约已离开待投递队列，请刷新后选择其他记录。',
@@ -20,7 +19,6 @@ const messages = {
   invalid_month: '请选择有效的统计月份。',
 }
 
-let token = ''
 let view = 'pending'
 let cursor = ''
 let loadSequence = 0
@@ -47,11 +45,10 @@ function displayTime(value) {
 }
 
 async function request(path, body) {
-  const headers = { Authorization: 'Bearer ' + token }
-  if (body) headers['Content-Type'] = 'application/json'
+  const headers = body ? { 'Content-Type': 'application/json' } : {}
   const response = await fetch(path, {
     method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined,
-    credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
   })
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
@@ -59,29 +56,6 @@ async function request(path, body) {
     throw Object.assign(new Error(messages[data.error] || fallback), { status: response.status })
   }
   return response.json()
-}
-
-function resetLogin(message = '') {
-  token = ''
-  ++loadSequence
-  unconfirmed.clear()
-  if (composer.open) composer.close()
-  draft = null
-  sending = false
-  byId('content').value = ''
-  byId('preview-content').textContent = ''
-  for (const field of ['app', 'app-id', 'agent', 'account', 'source']) byId('target-' + field).textContent = ''
-  rows.replaceChildren()
-  byId('usage-rows').replaceChildren()
-  byId('usage-data').hidden = true
-  byId('notice').textContent = ''
-  byId('login').hidden = false
-  byId('dashboard').hidden = true
-  byId('logout').hidden = true
-  byId('enter').disabled = false
-  byId('token').value = ''
-  showMessage('login-result', message, Boolean(message))
-  byId('token').focus()
 }
 
 function drawRow(item) {
@@ -150,9 +124,6 @@ async function loadPage(append = false) {
   try {
     const data = await request((isUsage ? '/api/admin/usage?' : '/api/admin/queue?') + params)
     if (sequence !== loadSequence) return
-    byId('dashboard').hidden = false
-    byId('logout').hidden = false
-    byId('login').hidden = true
     byId('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN')
     if (isUsage) { drawUsage(data); return }
     byId('action-head').hidden = view !== 'pending'
@@ -166,13 +137,12 @@ async function loadPage(append = false) {
   } catch (error) {
     if (sequence !== loadSequence) return
     const message = error.status ? error.message : '无法读取数据，请检查网络后重试。'
-    if (error.status === 401 || !byId('login').hidden) resetLogin(message)
+    if (error.status === 401) location.replace('/admin/login')
     else showMessage('queue-state', message, true)
   } finally {
     if (sequence === loadSequence) {
       byId('refresh').disabled = false
       byId('more').disabled = false
-      byId('enter').disabled = false
     }
   }
 }
@@ -214,16 +184,6 @@ function openComposer(item) {
   byId(retry ? 'send' : 'content').focus()
 }
 
-byId('login').addEventListener('submit', event => {
-  event.preventDefault()
-  token = byId('token').value.trim()
-  byId('token').value = ''
-  if (!token) return resetLogin('请输入管理员令牌。')
-  byId('enter').disabled = true
-  showMessage('login-result', '正在验证…')
-  void changeView('pending')
-})
-byId('logout').addEventListener('click', () => resetLogin())
 byId('pending').addEventListener('click', () => changeView('pending'))
 byId('usage-month').value = new Date().toISOString().slice(0, 7)
 byId('usage-month').addEventListener('change', () => { if (byId('usage-month').validity.valid) void loadPage() })
@@ -269,7 +229,7 @@ byId('send').addEventListener('click', async () => {
     await changeView('debug', '调试通知已记录，可刷新查看投递结果。')
   } catch (error) {
     if (draft !== action) return
-    if (error.status === 401) return resetLogin(error.message)
+    if (error.status === 401) return location.replace('/admin/login')
     if (!error.status || error.status >= 500 || error.status === 408) {
       unconfirmed.set(action.sourceId, action)
       renderComposer(true)
@@ -284,4 +244,5 @@ byId('send').addEventListener('click', async () => {
   }
 })
 
-window.addEventListener('pagehide', () => resetLogin())
+window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
+void loadPage()

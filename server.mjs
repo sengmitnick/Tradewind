@@ -1,10 +1,10 @@
 import http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createPool, requireDatabaseUrl, withTransaction } from './database.mjs'
-import { initConsole, handleConsole } from './console.mjs'
+import { initConsole, handleConsole, readCookie, setCookie } from './console.mjs'
 import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { demoProvider, handleDemo } from './demo.mjs'
@@ -37,10 +37,7 @@ export function readConfig(env = process.env, demo = false) {
 
 function httpError(status, code) { return Object.assign(new Error(code), { status, code }) }
 
-async function readJSON(req) {
-  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-    throw httpError(415, 'json_required')
-  }
+async function readBody(req) {
   const limit = 16 * 1024
   if (Number(req.headers['content-length']) > limit) throw httpError(413, 'request_too_large')
   const parts = []
@@ -50,7 +47,15 @@ async function readJSON(req) {
     if (size > limit) throw httpError(413, 'request_too_large')
     parts.push(chunk)
   }
-  try { return JSON.parse(Buffer.concat(parts).toString('utf8')) }
+  return Buffer.concat(parts).toString('utf8')
+}
+
+async function readJSON(req) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw httpError(415, 'json_required')
+  }
+  const raw = await readBody(req)
+  try { return JSON.parse(raw) }
   catch { throw httpError(400, 'invalid_json') }
 }
 
@@ -69,17 +74,69 @@ const files = new Map([
   ['/demo.js', ['public/demo.js', 'text/javascript']],
 ])
 
+const adminSessionSeconds = 3600
+
+function matchesAdminToken(ctx, value) {
+  const digest = token => createHash('sha256').update(token).digest()
+  return Boolean(value && ctx.config.adminToken && timingSafeEqual(digest(value), digest(ctx.config.adminToken)))
+}
+
+function adminSessionDigest(ctx, token) {
+  return createHmac('sha256', ctx.config.adminToken).update(token).digest('hex')
+}
+
+async function hasAdminAccess(ctx) {
+  const authorization = ctx.req.headers.authorization
+  if (authorization !== undefined) {
+    return matchesAdminToken(ctx, /^Bearer ([^\s]+)$/i.exec(authorization)?.[1])
+  }
+  const session = readCookie(ctx, 'operator')
+  if (!session) return false
+  const result = await ctx.db.query('SELECT 1 FROM operator_sessions WHERE digest=$1 AND expires>now()',
+    [adminSessionDigest(ctx, session)])
+  return result.rowCount === 1
+}
+
+function operatorLoginPage(ctx, invalid = false) {
+  const page = readFileSync(resolve(root, 'public/admin-login.html'), 'utf8')
+  ctx.res.writeHead(invalid ? 401 : 200, { 'Content-Type': 'text/html; charset=utf-8' })
+  ctx.res.end(page.replace('<!--error-->', invalid ? '<p class="error" role="alert">令牌无效，请重新输入。</p>' : ''))
+}
+
+async function handleOperatorSession(ctx) {
+  const { config, req, res, db, url } = ctx
+  const login = url.pathname === '/admin/login'
+  if (login && req.method === 'GET') return operatorLoginPage(ctx)
+  if (req.method !== 'POST') throw httpError(405, 'method_not_allowed')
+  if (req.headers.origin !== config.origin) throw httpError(403, 'forbidden_origin')
+  const previous = readCookie(ctx, 'operator')
+  if (login) {
+    if (req.headers['content-type']?.split(';')[0].trim() !== 'application/x-www-form-urlencoded') {
+      throw httpError(415, 'form_required')
+    }
+    const value = new URLSearchParams(await readBody(req)).get('token')
+    if (!matchesAdminToken(ctx, value?.trim())) return operatorLoginPage(ctx, true)
+    const token = randomBytes(32).toString('base64url')
+    await withTransaction(db, async client => {
+      await client.query('DELETE FROM operator_sessions WHERE expires<=now() OR digest=$1', [adminSessionDigest(ctx, previous)])
+      await client.query("INSERT INTO operator_sessions(digest,expires) VALUES($1,now()+$2*interval '1 second')",
+        [adminSessionDigest(ctx, token), adminSessionSeconds])
+    })
+    setCookie(ctx, 'operator', token, adminSessionSeconds, 'Strict')
+  } else {
+    if (previous) await db.query('DELETE FROM operator_sessions WHERE digest=$1', [adminSessionDigest(ctx, previous)])
+    setCookie(ctx, 'operator', '', 0, 'Strict')
+  }
+  res.writeHead(303, { Location: login ? '/admin' : '/' })
+  res.end()
+}
+
 async function handleAdmin(ctx) {
   const { config, req, url } = ctx
   if (!config.adminToken) throw httpError(404, 'not_found')
-  const bearer = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')
-  const digest = token => createHash('sha256').update(token).digest()
-  if (!bearer || !timingSafeEqual(digest(bearer[1]), digest(config.adminToken))) {
-    throw httpError(401, 'admin_unauthorized')
-  }
-  if (req.headers.origin !== undefined && req.headers.origin !== config.origin) {
-    throw httpError(403, 'forbidden_origin')
-  }
+  if (!await hasAdminAccess(ctx)) throw httpError(401, 'admin_unauthorized')
+  if ((req.headers.origin !== undefined || (!req.headers.authorization && req.method !== 'GET')) &&
+      req.headers.origin !== config.origin) throw httpError(403, 'forbidden_origin')
   if (url.pathname === '/api/admin/usage') {
     if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
     return ctx.json(200, await listAdminUsage(ctx))
@@ -113,6 +170,9 @@ export async function initializeStore(client, demo, vault) {
       throw Error('CREDENTIAL_KEY does not match this database')
     }
   }
+  await client.query(`CREATE TABLE IF NOT EXISTS operator_sessions (
+    digest TEXT PRIMARY KEY, expires TIMESTAMPTZ NOT NULL
+  )`)
   await initConsole(client)
   await initNotify(client)
 }
@@ -163,7 +223,17 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         await handleAdmin(ctx)
         return
       }
-      if (!config.adminToken && url.pathname.startsWith('/admin')) throw httpError(404, 'not_found')
+      if (url.pathname.startsWith('/admin')) {
+        if (!config.adminToken) throw httpError(404, 'not_found')
+        if (url.pathname === '/admin/login' || url.pathname === '/admin/logout') {
+          res.setHeader('Referrer-Policy', 'same-origin')
+          res.setHeader('X-Robots-Tag', 'noindex')
+          await handleOperatorSession(ctx)
+          return
+        }
+        if (!files.has(url.pathname) || !await hasAdminAccess(ctx)) throw httpError(404, 'not_found')
+        res.setHeader('Referrer-Policy', 'same-origin')
+      }
       if (await handleLingzhu(ctx) || await handleConsole(ctx) || await handleNotify(ctx) || await handleDemo(ctx)) return
       if (config.plugin && req.method === 'GET' &&
           ['/plugins/lingzhu/ai_plugin.json', '/plugins/lingzhu/openapi.yaml'].includes(url.pathname)) {

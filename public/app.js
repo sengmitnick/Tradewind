@@ -59,7 +59,7 @@ async function load() {
     main.replaceChildren(el('section', 'wrap workspace',
       el('h1', '', '暂时无法连接平台'), el('p', 'note', error.message),
       el('div', 'actions', btn('重新连接', load),
-        link('查看灵珠接入文档', pluginDocsUrl), link('查看信风提醒示例', exampleUrl))))
+        link('查看插件接入指南', '#guide'))))
   } finally {
     main.setAttribute('aria-busy', 'false')
   }
@@ -69,7 +69,7 @@ async function loginAction(button, path) {
   button.disabled = true
   try {
     await request(path, {})
-    history.replaceState(null, '', location.pathname)
+    history.replaceState(null, '', path === '/auth/demo' ? '#console' : '#home')
     await load()
   } catch (error) {
     toast(error.message)
@@ -80,7 +80,7 @@ async function loginAction(button, path) {
 
 const logoUrl = '/brand/tradewind-push.svg'
 const exampleUrl = 'https://github.com/sengmitnick/tradewind-todo'
-const pluginDocsUrl = 'https://github.com/sengmitnick/Tradewind/tree/main/plugins/lingzhu'
+const marketplaceUrl = 'https://rizon.rokid.com/explore/plugin'
 
 function logo(className) {
   const image = el('img', className)
@@ -104,16 +104,13 @@ function renderNav(path) {
     el('strong', '', '信风推送'), el('span', 'brand-en', 'Tradewind Push')))
   const nav = el('nav', 'nav')
   nav.setAttribute('aria-label', '导航')
-  nav.append(link('接入文档', '#guide'), link('方案与定价', '#plan'))
-  if (model.adminEnabled) nav.append(link('队列管理', '/admin'))
-  if (model.user || model.demo || model.wechatReady) nav.append(link('开发者控制台', '#console'))
-  if (model.user) nav.append(btn('退出登录', e => loginAction(e.currentTarget, '/auth/logout'), 'subtle'))
-  nav.querySelectorAll('a').forEach(anchor => {
-    const current = path || (model.user ? 'console' : 'home')
-    if (anchor.hash === '#' + current || (current === 'sdk' && anchor.hash === '#guide')) {
-      anchor.setAttribute('aria-current', 'page')
-    }
-  })
+  nav.append(link('接入指南', '#guide'), link('方案与定价', '#plan'))
+  if (path === 'console' && model?.user) {
+    nav.append(btn('退出登录', e => loginAction(e.currentTarget, '/auth/logout'), 'subtle'))
+  }
+  for (const anchor of nav.querySelectorAll('a')) {
+    if (anchor.hash === '#' + path) anchor.setAttribute('aria-current', 'page')
+  }
   mast.replaceChildren(el('div', 'bar', brand, nav))
 }
 
@@ -172,38 +169,44 @@ function reminderPreview() {
 }
 
 function pluginGuide() {
-  const resources = el('div', 'guide-actions', arrow('完整工作流配置', pluginDocsUrl, 'button primary', '↗'))
-  if (model.pluginReady) {
-    resources.append(link('插件描述 JSON', '/plugins/lingzhu/ai_plugin.json', 'button'),
-      link('OpenAPI YAML', '/plugins/lingzhu/openapi.yaml', 'button'))
-  }
-  const steps = [
-    ['导入插件', '在灵珠资源库创建云侧插件，填入服务地址，将插件描述 JSON 和 OpenAPI YAML 分别粘贴到导入编辑器。'],
-    ['绑定应用与账号', '在私有工作流中固定 AIUI 智能体 ID，将所属开发者的 Rokid SK 绑定为私密参数，收件人取当前会话的 Rokid 账号。'],
-    ['预约并查看结果', '用 prepareReminder 领取请求 ID，用户确认后用 scheduleReminder 提交文案与时间。用 listReminders 查看记录，用 cancelReminder 取消待发送的提醒。'],
-  ]
-  return el('section', 'panel plugin-guide', el('h2', '', '通过灵珠工作流接入'),
-    el('p', 'note', '用自己的 Rokid 开发者凭据即可接入，无需微信登录。'),
-    model.pluginReady ? codeBox('插件服务地址', location.origin, '复制地址') : null,
-    el('ol', 'plugin-steps', ...steps.map(([name, copy]) =>
-      el('li', '', el('h3', '', name), el('p', '', copy)))),
-    resources, arrow('查看「信风提醒」示例项目', exampleUrl, 'text-link', '↗'))
+  const listing = el('aside', 'market-card',
+    logo('market-icon'), el('h2', '', '信风推送'), el('p', 'market-author', '张润胜'),
+    el('p', 'market-description', '为 Rokid 眼镜发送即时或定时提醒，查看投递状态，取消待发送的提醒。'),
+    arrow('打开灵珠插件市场', marketplaceUrl, 'button primary', '↗'))
+  const parameters = el('details', 'market-settings',
+    el('summary', '', '查看工作流参数'),
+    el('dl', '',
+      el('dt', '', 'agentId'), el('dd', '', '填写接收通知的 AIUI 智能体 ID。'),
+      el('dt', '', 'developerSk'), el('dd', '', '绑定该智能体所属开发者的 Rokid SK，保存在私有配置中。'),
+      el('dt', '', 'accountId'), el('dd', '', '选择灵珠账号工具 get_account_info 返回的当前账号。'),
+      el('dt', '', 'requestId'), el('dd', '', '预约时先用插件领取请求 ID，用户确认后用它创建提醒。重试沿用同一个 ID。')))
+  const steps = el('ol', 'market-steps',
+    el('li', '', el('h2', '', '找到「信风推送」'),
+      el('p', '', '登录灵珠平台，进入「插件」，搜索「信风推送」。选择张润胜发布、带绿色圆铃图标的插件。')),
+    el('li', '', el('h2', '', '添加到自己的工作流'),
+      el('p', '', '选好预约、查询或取消提醒所需的工具，配置自己的智能体和开发者凭据，收件人绑定当前会话的账号。'), parameters),
+    el('li', '', el('h2', '', '试一条提醒'),
+      el('p', '', '发布工作流后，在眼镜上试一句「两分钟后提醒我发资料」。确认预约后退出应用，两分钟后查看眼镜收到的通知。')))
+  return el('div', 'wrap workspace market-guide',
+    crumb('返回首页', '#home'), el('h1', '', '从灵珠插件市场接入'),
+    el('p', 'lead', '给自己的 AIUI 应用加上眼镜提醒，只需在灵珠里配置一次。'),
+    el('div', 'market-layout', listing, steps))
 }
 
 function home() {
   const intro = el('div', 'hero-copy',
     link('SJ 比赛期间完全免费', '#plan', 'competition-link'),
     el('h1', '', '应用退出，', el('br'), el('span', '', '提醒照常抵达。')),
-    el('p', 'lead', '在灵珠工作流里约好时间，信风就会把提醒送到 Rokid 眼镜。给自己的 AIUI 应用接入通知，无需再买服务器、为通知服务备案域名。'),
+    el('p', 'lead', '从灵珠插件市场添加「信风推送」，就能把提醒准时送到 Rokid 眼镜。无需为通知服务单独购买服务器或备案域名。'),
     el('div', 'actions', arrow('接入灵珠插件', '#guide', 'button primary'),
       arrow('查看示例应用', exampleUrl, 'text-link', '↗')))
   const workflow = el('section', 'workflow', el('div', 'workflow-heading',
-    el('h2', '', '一条提醒，如何抵达眼镜？'), arrow('查看接入文档', '#guide')),
+    el('h2', '', '一条提醒，如何抵达眼镜？'), arrow('查看接入指南', '#guide')),
     el('ol', 'journey',
       el('li', '', el('span', 'journey-actor', 'AIUI 应用'), el('h3', '', '说出事项和时间'),
         el('p', '', '用户在眼镜上预约一条提醒，应用把内容和当前账号交给工作流。')),
       el('li', '', el('span', 'journey-actor', '灵珠工作流'), el('h3', '', '调用信风插件'),
-        el('p', '', '工作流领取请求 ID，再向信风提交预约。网络重试也只创建一条提醒。')),
+        el('p', '', '工作流把确认好的事项和时间交给信风，预约一条眼镜提醒。')),
       el('li', '', el('span', 'journey-actor', '信风推送'), el('h3', '', '到点送往眼镜'),
         el('p', '', '应用退出后，信风继续按时投递。通知可显示文字，也可点开指定页面。'))))
   return el('div', 'wrap home', el('section', 'hero', intro, reminderPreview()), workflow,
@@ -213,13 +216,9 @@ function home() {
 }
 
 function loginPage() {
-  const actions = el('div', 'actions')
-  if (!model.demo && model.wechatReady) actions.append(link('微信扫码登录', '/auth/wechat', 'button primary'))
-  if (model.demo) actions.append(btn('进入本地演示', event => loginAction(event.currentTarget, '/auth/demo'), 'button primary'))
+  const actions = el('div', 'actions', btn('进入本地演示', event => loginAction(event.currentTarget, '/auth/demo'), 'button primary'))
   return el('div', 'wrap workspace', crumb('返回首页', '#home'), el('h1', '', '开发者控制台'),
-    el('p', 'lead', model.demo ? '进入本地演示，创建应用并试送一条提醒。' : model.wechatReady ?
-      '使用微信登录，管理 SDK 接入的应用、查看提醒记录和用量。' : '当前站点尚未启用微信登录。'),
-    actions, arrow('免登录接入灵珠插件', '#guide'))
+    el('p', 'lead', '进入本地演示，创建应用并试送一条提醒。'), actions)
 }
 
 const statusNames = {
@@ -258,7 +257,7 @@ function appList() {
   for (const app of model.apps) {
     list.append(el('div', 'app-row',
       el('div', 'app-info', el('h3', '', link(app.name, detailUrl(app.id))), el('p', 'mono muted', app.id)),
-      link('配置与接入', detailUrl(app.id), 'button small')))
+      link('应用配置', detailUrl(app.id), 'button small')))
   }
   if (!model.apps.length) list.append(el('p', 'empty', '还没有应用。用已发布的 Rokid 智能体 ID 创建第一个应用。'))
   return el('section', 'panel', head, list)
@@ -281,7 +280,7 @@ function dashboard() {
     el('section', 'panel', el('div', 'section-heading', el('h2', '', '最近投递'), refreshButton()), logs(model.deliveries)))
 }
 
-function crumb(label = '控制台', target = '#') {
+function crumb(label = '控制台', target = '#console') {
   return el('p', 'breadcrumb', link(label, target))
 }
 
@@ -300,7 +299,7 @@ function makeField(label, key, value, hint, options = {}) {
 
 function appForm(app) {
   const form = el('form', 'panel form')
-  const back = app ? detailUrl(app.id) : '#'
+  const back = app ? detailUrl(app.id) : '#console'
   const errorBox = el('p', 'error')
   errorBox.setAttribute('role', 'alert')
   form.append(makeField('应用名称', 'name', app?.name || '', '', { limit: 80, placeholder: '例如：每日练习' }),
@@ -337,74 +336,6 @@ function appForm(app) {
     el('h1', '', app ? '编辑应用' : '新建应用'), form)
 }
 
-function codeBox(title, code, label = '复制代码') {
-  const copy = btn(label, async () => {
-    try {
-      await navigator.clipboard.writeText(code)
-      toast('已复制到剪贴板')
-    } catch {
-      const selection = window.getSelection()
-      const range = document.createRange()
-      range.selectNodeContents(codeNode)
-      selection.removeAllRanges()
-      selection.addRange(range)
-      toast('内容已选中，可使用系统复制快捷键')
-    }
-  }, 'button small')
-  const codeNode = el('code', '', code)
-  return el('div', 'source', el('div', 'row-between', title, copy), el('pre', '', codeNode))
-}
-
-function guideContent(app) {
-  const id = app?.id || '<APP_ID>'
-  const base = location.origin + '/v1/apps/' + id
-  const moduleSource = [
-    "import { createOpenAPI } from 'open'", "import wx from 'wx'",
-    "import { createNotifyClient } from './lib/notify.js'", '',
-    'const api = await createOpenAPI()',
-    'const notify = createNotifyClient({',
-    '  origin: ' + JSON.stringify(location.origin) + ',',
-    '  appId: ' + JSON.stringify(id) + ',',
-    '  storage: {', '    getItem: k => wx.getStorageSync(k),',
-    '    setItem: (k, v) => wx.setStorageSync(k, v),', '    removeItem: k => wx.removeStorageSync(k),', '  },',
-    '  getProfile: () => api.account.getProfile()',
-    '})', '',
-    '// 用户主动点击「开启通知」时', 'await notify.subscribe()',
-  ].join('\n')
-  const requestSnippet = [
-    'POST ' + base + '/reminders',
-    'Content-Type: application/json',
-    'Authorization: Bearer <subscriptionToken>',
-    '',
-    '{',
-    '  "requestId": "focus-session-42-end",',
-    '  "content": "该休息一下了"',
-    '}',
-  ].join('\n')
-  const download = link('下载接入 SDK', '/sdk/notify.js', 'button')
-  download.download = 'notify.js'
-  const steps = el('ol', 'instructions')
-  for (const text of [
-    '将 SDK 放入应用 lib 目录。Studio 的「Rokid 账号信息」仅在应用读取手机号时才需勾选。',
-    '用户主动开启通知时调用 notify.subscribe()。SDK 将 accountId、一次性账号校验码 code 和 consent: true 一同 POST 到 subscriptions。校验通过后，SDK 为当前账号保存订阅令牌，可直接创建第一条业务提醒。',
-    '需要跳转时，将提醒的目标页面加入智能体 app.json，并在该页的 schema.data.properties 中声明 reminderId、openCode 两个可选字符串。',
-    'SDK 发送纯文本可直接调用 notify.remind({ content })。需要打开应用页面时附上 route，可用 parameters 携带目标页已声明的业务字段。定时投递传入含时区的 sendAt。带跳转的提醒可通过 notify.opened(params.reminderId, params.openCode) 上报打开。',
-  ]) steps.append(el('li', '', text))
-  return el('section', 'panel', el('div', 'section-heading', el('h2', '', '在 AIUI 应用中接入'), download),
-    steps, codeBox('notify.js · 初始化与订阅', moduleSource),
-    codeBox('SDK · 发送带跳转的提醒', [
-      'const reminder = await notify.remind({',
-      "  content: '继续上次的练习',",
-      "  route: 'pages/lesson/index',",
-      "  parameters: { lessonId: '42' }",
-      '})',
-    ].join('\n')),
-    codeBox('HTTP · 发送纯文本提醒', requestSnippet),
-    el('p', 'note', '每次调用 notify.remind()，SDK 优先使用你传入的 requestId。省略时，SDK 在首次发送前生成唯一的键。网络中断、超时或 HTTP 408、502、503、504 时，SDK 用原键和请求内容最多再试一次。创建请求最终失败时，可从 err.requestId 取回该键。'),
-    el('p', 'note', '直接调用 HTTP 时 requestId 必填，遗漏会返回 400，不创建提醒。为每次独立发送使用新键，需要重试或跨重启恢复时沿用首次保存的键和请求内容。平台返回的 id 标识已创建的记录，投递进度可在控制台查看。'),
-    el('p', 'note', '调用 notify.cancel(reminder.id) 可取消排队中的提醒，调用 notify.unsubscribe() 可关闭当前账号的订阅。'))
-}
-
 function detail(app) {
   const overview = el('dl', 'details')
   for (const [label, value] of [['平台 App ID', app.id], ['Rokid 智能体 ID', app.agentId]]) {
@@ -413,30 +344,34 @@ function detail(app) {
   const actions = el('div', 'hgroup', link('编辑配置', detailUrl(app.id) + '/edit', 'button'))
   if (model.demo) actions.append(link('本地试送', '/demo?app=' + encodeURIComponent(app.id), 'button primary'))
   return el('div', 'wrap workspace detail', crumb('返回控制台'),
-    el('div', 'row-between', el('h1', '', app.name), actions), overview, guideContent(app),
+    el('div', 'row-between', el('h1', '', app.name), actions), overview,
     el('section', 'panel', el('div', 'section-heading', el('h2', '', '应用投递记录'), refreshButton()),
       logs(model.deliveries.filter(row => row.appId === app.id))))
 }
 
 function render() {
-  if (!model) return
-  const path = location.hash.slice(1)
-  renderNav(path)
+  let path = location.hash.slice(1)
+  const consolePage = path === 'console' || path === 'new' || path.startsWith('apps/')
+  if (consolePage && !model) {
+    renderNav('console')
+    main.setAttribute('aria-busy', 'true')
+    main.replaceChildren(el('p', 'loading', '正在连接平台…'))
+    load()
+    return
+  }
+  if (path === 'sdk' || (consolePage && !model.user && !model.demo)) {
+    history.replaceState(null, '', '#guide')
+    path = 'guide'
+  }
   let content
-  if (path === 'home') {
-    content = home()
-  } else if (path === 'guide') {
-    content = el('div', 'wrap guide workspace', crumb('返回首页', '#home'), el('h1', '', '接入文档'), pluginGuide(),
-      el('section', 'panel', el('h2', '', 'SDK 与 HTTP 接口'), el('p', 'note', '已在控制台创建应用的开发者，也可从 AIUI 应用直接提交提醒。'),
-        arrow('查看 SDK 接入文档', '#sdk')))
-  } else if (path === 'sdk') {
-    content = el('div', 'wrap guide workspace', crumb('返回接入文档', '#guide'), el('h1', '', 'SDK 与 HTTP 接口'), guideContent())
+  if (path === 'guide') {
+    content = pluginGuide()
   } else if (path === 'plan') {
     content = el('div', 'wrap workspace pricing-page', crumb('返回首页', '#home'), el('h1', '', '方案与定价'), plans())
-  } else if (path === 'console' && !model.user) {
-    content = loginPage()
-  } else if (!model.user) {
+  } else if (!consolePage) {
     content = home()
+  } else if (!model.user) {
+    content = loginPage()
   } else if (path === 'new') {
     content = appForm()
   } else if (path.startsWith('apps/')) {
@@ -447,15 +382,22 @@ function render() {
   } else {
     content = dashboard()
   }
+  ++loadNumber
+  main.setAttribute('aria-busy', 'false')
+  renderNav(consolePage && path !== 'guide' ? 'console' : path)
   main.replaceChildren(content)
   document.title = content.classList.contains('home') ? '信风推送 · Rokid AIUI 眼镜通知服务' :
     (content.querySelector('h1')?.textContent || '开发者平台') + ' · 信风推送'
 }
 
-main.append(el('p', 'loading', '正在连接通知平台…'))
+document.querySelector('.skip').addEventListener('click', event => {
+  event.preventDefault()
+  main.focus()
+  main.scrollIntoView()
+})
 window.addEventListener('hashchange', () => {
   render()
   window.scrollTo(0, 0)
   main.focus({ preventScroll: true })
 })
-load()
+render()
