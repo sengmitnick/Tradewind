@@ -73,7 +73,7 @@ paths:
                   description: prepareReminder 为本次提醒签发的请求 ID。重试时使用原值。
                 accountId:
                   type: string
-                  description: 接收提醒的 Rokid 账号 ID，由应用或私有工作流绑定当前收件人。
+                  description: 接收提醒的 Rokid 账号 ID。面向用户的工作流绑定灵珠只读系统变量 account_id。
                 content:
                   type: string
                   minLength: 1
@@ -140,7 +140,7 @@ paths:
         - name: accountId
           in: query
           required: false
-          description: 收件人的 Rokid 账号 ID。省略整个字段时查询此智能体的全部收件人。查询本人通知时绑定当前账号 ID。
+          description: 查询本人通知时绑定灵珠只读系统变量 account_id，缺少账号时结束请求。开发者在私有管理工作流中省略此字段可查询该智能体的全部收件人。
           schema:
             type: string
         - name: status
@@ -242,7 +242,7 @@ paths:
                   description: 智能体所属开发者的 Rokid SK，绑定私有工作流中的同一密钥。
                 accountId:
                   type: string
-                  description: 绑定当前收件人的 Rokid 账号 ID。
+                  description: 待取消提醒的收件人。面向用户的工作流绑定灵珠只读系统变量 account_id。
                 id:
                   type: string
                   description: 从 listReminders 的 items 中取用户选中的那条通知的 id。

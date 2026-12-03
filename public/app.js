@@ -178,13 +178,13 @@ function pluginGuide() {
     el('dl', '',
       el('dt', '', 'agentId'), el('dd', '', '填写接收通知的 AIUI 智能体 ID。'),
       el('dt', '', 'developerSk'), el('dd', '', '绑定该智能体所属开发者的 Rokid SK，保存在私有配置中。'),
-      el('dt', '', 'accountId'), el('dd', '', '选择灵珠账号工具 get_account_info 返回的当前账号。'),
+      el('dt', '', 'accountId'), el('dd', '', '在灵珠智能体的「编辑变量 → 系统变量 → 用户信息」中启用 account_id，将它绑定到工具的 accountId。这是当前用户的账号 ID，无需手机号。'),
       el('dt', '', 'requestId'), el('dd', '', '预约时先用插件领取请求 ID，用户确认后用它创建提醒。重试沿用同一个 ID。')))
   const steps = el('ol', 'market-steps',
     el('li', '', el('h2', '', '找到「信风推送」'),
       el('p', '', '登录灵珠平台，进入「插件」，搜索「信风推送」。选择张润胜发布、带绿色圆铃图标的插件。')),
     el('li', '', el('h2', '', '添加到自己的工作流'),
-      el('p', '', '选好预约、查询或取消提醒所需的工具，配置自己的智能体和开发者凭据，收件人绑定当前会话的账号。'), parameters),
+      el('p', '', '选好预约、查询或取消所需的工具，配置自己的智能体和开发者凭据。工作流读到当前用户的账号 ID 后，再执行相应操作。'), parameters),
     el('li', '', el('h2', '', '试一条提醒'),
       el('p', '', '发布工作流后，在眼镜上试一句「两分钟后提醒我发资料」。确认预约后退出应用，两分钟后查看眼镜收到的通知。')))
   return el('div', 'wrap workspace market-guide',
