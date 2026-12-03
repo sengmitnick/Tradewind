@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#f5f8f5">
-  <title>队列管理 · 信风推送</title>
+  <title>运营后台 · 信风推送</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/tradewind-push.svg">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/admin.css">
   <script defer src="/admin.js"></script>
@@ -13,7 +14,7 @@
   <a class="skip" href="#main">跳到主要内容</a>
   <header id="mast">
     <div class="bar">
-      <a class="brand" href="/"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>信风推送</a>
+      <a class="brand" href="/"><img src="/brand/tradewind-push.svg" width="36" height="36" alt="">信风推送</a>
       <nav class="nav" aria-label="平台导航">
         <a href="/">开发者控制台</a>
         <button id="logout" type="button" hidden>退出管理</button>
@@ -21,7 +22,7 @@
     </div>
   </header>
   <main id="main" class="wrap workspace">
-    <h1>队列管理</h1>
+    <h1>运营后台</h1>
     <form id="login" class="panel admin-login" autocomplete="off">
       <label class="field" for="token">管理员令牌
         <input id="token" type="password" autocomplete="off" spellcheck="false" required>
@@ -31,11 +32,12 @@
       <p id="login-result" class="error" role="status"></p>
     </form>
 
-    <section id="dashboard" class="panel queue-panel" aria-label="通知队列" hidden>
+    <section id="dashboard" class="panel queue-panel" aria-label="运营数据" hidden>
       <div class="queue-tools">
-        <div class="queue-views" aria-label="队列视图" role="group">
+        <div class="queue-views" aria-label="运营视图" role="group">
           <button type="button" id="pending" aria-pressed="true">待投递队列</button>
           <button type="button" id="debug" aria-pressed="false">调试记录</button>
+          <button type="button" id="usage" aria-pressed="false">月度用量</button>
         </div>
         <div class="queue-refresh">
           <span id="updated" class="note"></span>
@@ -43,6 +45,23 @@
         </div>
       </div>
       <p id="notice" class="admin-message" role="status"></p>
+      <section id="usage-panel" hidden aria-label="月度用量">
+        <label for="usage-month">统计月份（UTC）</label>
+        <input id="usage-month" type="month" required>
+        <div id="usage-data" hidden>
+          <dl class="usage-totals">
+            <div><dt>新建提醒</dt><dd id="usage-created"></dd></div>
+            <div><dt>活跃开发者身份</dt><dd id="usage-developers"></dd></div>
+            <div><dt>活跃应用</dt><dd id="usage-apps"></dd></div>
+          </dl>
+          <p class="note">按提醒创建时间统计，每条预约计一次。开发者身份按灵珠接入凭据或控制台账号区分。</p>
+          <table id="usage-table">
+            <caption>提醒量前 20 的应用</caption>
+            <thead><tr><th scope="col">应用 / 智能体 ID</th><th scope="col">应用来源</th><th scope="col">开发者标识尾号</th><th scope="col">提醒数</th></tr></thead>
+            <tbody id="usage-rows"></tbody>
+          </table>
+        </div>
+      </section>
       <p id="queue-state" class="queue-state" role="status"></p>
       <table id="queue-table" hidden>
         <thead>

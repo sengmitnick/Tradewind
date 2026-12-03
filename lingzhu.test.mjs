@@ -7,9 +7,9 @@ import { initNotify, tick } from './notify.mjs'
 import { credentialVault } from './provider.mjs'
 import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
 
-async function setup(t, quota = 1000) {
+async function setup(t) {
   const { db } = await createTestDatabase(t)
-  const config = { key: randomBytes(32), monthlyQuota: quota, maxApps: 3, plugin: true }
+  const config = { key: randomBytes(32), plugin: true }
   const vault = credentialVault(config.key)
   await initConsole(db)
   await initNotify(db)
@@ -92,7 +92,7 @@ test('AIUI workflow forwards scoped reminders, pagination and errors as final te
 })
 
 test('Lingzhu plugin scopes a single-use proof to its account and agent and accepts retries without duplicate reminders', async t => {
-  const { checked, config, db, post, sent, tick } = await setup(t, 2)
+  const { checked, config, db, post, sent, tick } = await setup(t)
   await assert.rejects(post('prepare', { ...proof, developerSk: undefined }), { code: 'invalid_input' })
   await assert.rejects(post('prepare', { ...proof, consent: false }), { code: 'consent_required' })
   await assert.rejects(post('prepare', { ...proof, code: 'different-user:wrong' }), { code: 'verification_failed' })
@@ -122,8 +122,8 @@ test('Lingzhu plugin scopes a single-use proof to its account and agent and acce
   assert.equal(await tick(), 0)
   const third = await post('prepare', { ...proof, accountId: 'second', code: 'second:code1' })
   assert.notEqual(third.requestId, first.requestId)
-  await assert.rejects(post('schedule', { ...request, ticket: third.ticket }), { code: 'monthly_quota_exceeded' })
-  assert.equal((await db.query('SELECT used FROM notify_quota')).rows[0].used, 2)
+  assert.equal((await post('schedule', { ...request, ticket: third.ticket })).status, 'queued')
+  assert.equal((await db.query('SELECT used FROM notify_quota')).rows[0].used, 3)
   config.plugin = false
   await assert.rejects(post('schedule', request), { code: 'not_found' })
 })
@@ -149,8 +149,8 @@ test('fresh proofs can recover expired tickets for one operation; revoked and ex
 })
 
 
-test('self-service credentials isolate applications, quotas, grants and encrypted SK even with identical agent IDs', async t => {
-  const { config, db, post } = await setup(t, 1)
+test('self-service credentials isolate applications, usage, grants and encrypted SK even with identical agent IDs', async t => {
+  const { config, db, post } = await setup(t)
   const a = await post('prepare', proof)
   const b = await post('prepare', { ...proof, code: 'self:from-other-developer', developerSk: 'beta-sk' })
   const c = await post('prepare', { ...proof, code: 'self:from-other-agent', agentId: 'beta' })
@@ -166,8 +166,9 @@ test('self-service credentials isolate applications, quotas, grants and encrypte
   const second = await post('schedule', { ...data, ticket: b.ticket })
   assert.notEqual(first.id, second.id)
   await assert.rejects(post('schedule', { ...data, ticket: c.ticket }), { code: 'invalid_ticket' })
-  await assert.rejects(post('schedule', { ...data, agentId: 'beta', ticket: c.ticket }), { code: 'monthly_quota_exceeded' })
-  assert.equal((await db.query('SELECT * FROM notify_quota')).rowCount, 2)
+  assert.equal((await post('schedule', { ...data, agentId: 'beta', ticket: c.ticket })).status, 'queued')
+  const { rows: usage } = await db.query('SELECT owner_id,used FROM notify_quota ORDER BY used DESC')
+  assert.deepEqual(usage, [{ owner_id: apps[0].owner_id, used: 2 }, { owner_id: apps[1].owner_id, used: 1 }])
 })
 
 test('unverified agent IDs and SKs cannot expand rate-limit storage or exceed the provider-call budget', async t => {
@@ -182,23 +183,18 @@ test('unverified agent IDs and SKs cannot expand rate-limit storage or exceed th
   assert.equal((await db.query('SELECT id FROM apps')).rowCount, 0)
 })
 
-test('concurrent self-service registrations respect the per-credential app cap while existing agents remain usable', async t => {
+test('self-service registrations permit more than three agent IDs per credential and coalesce retries', async t => {
   const { db, post } = await setup(t)
-  const results = await Promise.allSettled(['a', 'b', 'c', 'd', 'e'].map(agentId =>
-    post('prepare', { ...proof, agentId, code: 'self:' + agentId })))
-  assert.equal(results.filter(result => result.status === 'fulfilled').length, 3)
-  for (const result of results.filter(result => result.status === 'rejected')) {
-    assert.equal(result.reason.code, 'app_limit_exceeded')
-    assert.equal(result.reason.status, 429)
-  }
-  const { rows } = await db.query('SELECT agent_id FROM apps')
-  assert.equal(rows.length, 3)
+  const ids = ['a', 'b', 'c', 'd', 'e']
+  await Promise.all(ids.map(agentId => post('prepare', { ...proof, agentId, code: 'self:' + agentId })))
+  const { rows } = await db.query('SELECT agent_id FROM apps ORDER BY agent_id')
+  assert.deepEqual(rows.map(row => row.agent_id), ids)
   const known = { ...proof, agentId: rows[0].agent_id }
   const replay = await post('prepare', { ...known, code: 'self:' + known.agentId })
   const fresh = await post('prepare', { ...known, code: 'self:fresh' })
   assert.equal(replay.requestId, fresh.requestId)
-  assert.equal((await post('prepare', { ...proof, agentId: 'fourth', developerSk: 'beta-sk', code: 'self:other-sk' })).code, 200)
-  assert.equal((await db.query('SELECT * FROM apps')).rowCount, 4)
+  assert.equal((await post('prepare', { ...proof, agentId: 'a', developerSk: 'beta-sk', code: 'self:other-sk' })).code, 200)
+  assert.equal((await db.query('SELECT * FROM apps')).rowCount, 6)
 })
 
 test('v2 issues a request ID before knowing the recipient or developer, with no registration or quota use', async t => {
@@ -219,7 +215,7 @@ test('v2 issues a request ID before knowing the recipient or developer, with no 
 })
 
 test('v2 uses a developer credential at delivery and schedules the same request exactly once', async t => {
-  const { checked, db, post, sent, tick } = await setup(t, 1)
+  const { checked, db, post, sent, tick } = await setup(t)
   const { requestId } = await post('prepare', { agentId: 'alpha', operationId: 'todo-2' }, 'v2')
   const data = { developerSk: 'alpha-sk', agentId: 'alpha', accountId: 'wearer', requestId, content: '休息一下' }
   const schedule = (changes = {}) => post('schedule', { ...data, ...changes }, 'v2')
@@ -242,10 +238,13 @@ test('v2 uses a developer credential at delivery and schedules the same request 
   const { rows: quotas } = await db.query('SELECT used FROM notify_quota')
   assert.deepEqual(quotas.map(q => q.used), [1, 1])
   const fresh = await post('prepare', { agentId: 'alpha' }, 'v2')
-  await assert.rejects(schedule({ requestId: fresh.requestId, accountId: 'unused' }), { code: 'monthly_quota_exceeded' })
-  assert.equal((await db.query("SELECT id FROM notify_subscriptions WHERE account_id='unused'")).rowCount, 0)
   await db.query("UPDATE notify_subscriptions SET token_hash=NULL WHERE account_id='wearer'")
   await assert.rejects(schedule({ requestId: fresh.requestId }), { code: 'subscription_revoked' })
+  await db.query(`UPDATE notify_quota q SET used=1000
+    FROM apps a JOIN notify_reminders r ON r.app_id=a.id
+    WHERE q.owner_id=a.owner_id AND r.id=$1`, [responses[0].id])
+  assert.equal((await schedule({ requestId: fresh.requestId, accountId: 'new-wearer' })).status, 'queued')
+  assert.deepEqual((await db.query('SELECT used FROM notify_quota ORDER BY used')).rows, [{ used: 1 }, { used: 1001 }])
 })
 
 test('v2 rejects malformed account IDs before creating subscriptions or charging quota', async t => {

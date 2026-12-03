@@ -120,10 +120,13 @@ jobs:
             -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE:latest"
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
+          curl -fsS http://127.0.0.1:4387/api/console | jq -e '.pluginReady and (.maxApps == null) and (.usage.limit == null)'
+          curl -fsS http://127.0.0.1:4387/brand/tradewind-push.svg > /dev/null
           curl -fsS http://127.0.0.1:4387/admin > /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4387/api/admin/queue)" = 401
           curl -fsS -H 'Authorization: Bearer ci-smoke-only' http://127.0.0.1:4387/api/admin/queue | jq -e '.items == []'
-          curl -fsS http://127.0.0.1:4387/plugins/lingzhu/ai_plugin.json | jq -e '.api.type == "openapi"'
+          curl -fsS -H 'Authorization: Bearer ci-smoke-only' http://127.0.0.1:4387/api/admin/usage | jq -e '.created == 0 and .topApps == []'
+          curl -fsS http://127.0.0.1:4387/plugins/lingzhu/ai_plugin.json | jq -e '.api.type == "openapi" and .logo_url == "https://notify.example.invalid/brand/tradewind-push.png"'
           curl -fsS http://127.0.0.1:4387/plugins/lingzhu/openapi.yaml | grep -Fq 'https://notify.example.invalid'
           echo "Docker Image: $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
           echo "TRADEWIND_IMAGE=$IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"

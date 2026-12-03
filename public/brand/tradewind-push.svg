@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 1254 1254"
+     role="img" aria-labelledby="title desc">
+  <title id="title">信风推送 · 圆铃</title>
+  <desc id="desc">米白底上的墨绿圆铃，斜线分开上下两瓣，右下留出弯曲的铃口。</desc>
+  <rect id="background" width="1254" height="1254" fill="#F5F0E7"/>
+  <g id="bell" fill="#114542">
+    <path id="crown" d="
+      M 319 771
+      C 296 723 284 677 284 624
+      C 284 509 338 407 430 345
+      C 467 320 508 300 552 290
+      C 577 284 601 281 626 281
+      C 753 281 864 348 922 460 Z"/>
+    <path id="shell-and-sound-slot" d="
+      M 332 797 L 936 485
+      C 959 535 970 581 970 632
+      C 970 804 839 951 660 974
+      C 753 940 858 846 881 745
+      C 886 723 874 703 854 696
+      C 832 689 809 703 805 729
+      C 790 836 709 929 603 974
+      C 490 966 390 902 332 797 Z"/>
+  </g>
+</svg>

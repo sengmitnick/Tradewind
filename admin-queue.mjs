@@ -50,6 +50,34 @@ export async function listAdminQueue(ctx) {
   return { items, nextCursor }
 }
 
+export async function listAdminUsage(ctx) {
+  const month = ctx.url.searchParams.get('month') ?? new Date().toISOString().slice(0, 7)
+  if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) fail(400, 'invalid_month')
+  const start = Date.parse(month + '-01T00:00:00Z')
+  const end = new Date(start)
+  end.setUTCMonth(end.getUTCMonth() + 1)
+
+  const { rows: [summary] } = await ctx.db.query(`
+    WITH app_usage AS (
+      SELECT app_id,count(*)::float8 AS created
+      FROM notify_reminders
+      WHERE created_at >= $1 AND created_at < $2 AND debug_source_id IS NULL
+      GROUP BY app_id
+    ), most_active AS (
+      SELECT a.id AS "appId",a.name AS "appName",a.agent_id AS "agentId",
+        right(a.owner_id,8) AS "ownerSuffix",au.created,
+        CASE WHEN starts_with(u.subject,'service:') THEN 'lingzhu'
+          WHEN starts_with(u.subject,'demo:') THEN 'demo' ELSE 'console' END AS source
+      FROM app_usage au JOIN apps a ON a.id=au.app_id JOIN users u ON u.id=a.owner_id
+      ORDER BY au.created DESC,a.id LIMIT 20
+    )
+    SELECT coalesce(sum(used),0)::float8 AS created,count(*)::float8 AS developers,
+      (SELECT count(*)::float8 FROM app_usage) AS apps,
+      (SELECT coalesce(json_agg(m ORDER BY m.created DESC,m."appId"),'[]') FROM most_active m) AS "topApps"
+    FROM notify_quota WHERE month=$3 AND used>0`, [start, end.getTime(), month])
+  return { month, ...summary }
+}
+
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i
 
 export async function enqueueAdminDebug(ctx, sourceId) {

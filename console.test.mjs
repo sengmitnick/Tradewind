@@ -8,7 +8,7 @@ async function fixture(t, extra = {}) {
   const { db } = await createTestDatabase(t)
   await initConsole(db)
   const config = {
-    origin: 'https://notify.example', monthlyQuota: 100, maxApps: 3, demo: false,
+    origin: 'https://notify.example', demo: false,
     wechatId: 'wx-application-id', wechatSecret: 'wx-secret', ...extra,
   }
   const openids = new Map([['code-a', 'user-a'], ['code-b', 'user-b']])
@@ -46,7 +46,7 @@ async function fixture(t, extra = {}) {
         url: new URL(path, config.origin), body: async () => body,
         json(status, payload) { reply.status = status; reply.payload = payload },
         seal: (plain) => createHash('sha256').update(plain).digest('hex'),
-        usage: () => ({ used: 0, limit: 100, month: '2026-11' }), deliveries: () => [],
+        usage: () => ({ used: 0, limit: null, month: '2026-11' }), deliveries: () => [],
       }
       reply.user = await currentUser(ctx)
       reply.handled = await handleConsole(ctx)
@@ -118,7 +118,7 @@ test('provider failures create no session and cannot replay the callback', async
 })
 
 test('developer sessions isolate apps and credentials and returning login retains ownership', async (t) => {
-  const { db, browser } = await fixture(t, { maxApps: 1 })
+  const { db, browser } = await fixture(t)
   const a = browser()
   const b = browser()
   assert.equal((await a('GET', '/api/console')).payload.user, null)
@@ -148,7 +148,7 @@ test('developer sessions isolate apps and credentials and returning login retain
   assert.notEqual(sibling.payload.app.id, id)
   assert.equal((await b('GET', '/api/console')).payload.apps.length, 1)
   assert.equal((await a('GET', '/api/console')).payload.apps.length, 1)
-  assert.equal((await a('POST', '/api/apps', { ...example, agentId: 'another' })).status, 429)
+  assert.equal((await a('POST', '/api/apps', example)).status, 409)
   assert.equal((await a('POST', '/api/apps/' + id, { agentId: 'other' })).status, 400)
   assert.equal((await a('POST', '/api/apps/' + id, { name: '复习', sk: '' })).status, 200)
   assert.equal((await db.query('SELECT sk_cipher FROM apps WHERE id=$1', [id])).rows[0].sk_cipher, oldCipher)
@@ -182,14 +182,15 @@ test('demo login requires explicit local deployment and stores only simulated cr
   assert.equal((await b('GET', '/api/console')).payload.apps.length, 0)
 })
 
-test('concurrent app creation honors the per-owner limit and initialization preserves ownership and sessions', async t => {
-  const { db, browser } = await fixture(t, { maxApps: 1 })
+test('concurrent creation allows more than three apps and initialization preserves ownership and sessions', async t => {
+  const { db, browser } = await fixture(t)
   const call = browser()
   await oauth(call, 'code-a')
-  const results = await Promise.all(['first', 'second'].map(agentId =>
+  const results = await Promise.all(['first', 'second', 'third', 'fourth', 'fourth'].map(agentId =>
     call('POST', '/api/apps', { ...example, agentId })))
-  assert.deepEqual(results.map(r => r.status).sort(), [201, 429])
-  const created = results.find(r => r.status === 201).payload.app
+  assert.deepEqual(results.map(r => r.status).sort(), [201, 201, 201, 201, 409])
   await initConsole(db)
-  assert.deepEqual((await call('GET', '/api/console')).payload.apps, [created])
+  const { payload } = await call('GET', '/api/console')
+  assert.deepEqual(payload.apps.map(app => app.agentId).sort(), ['first', 'fourth', 'second', 'third'])
+  assert.equal(payload.maxApps, null)
 })

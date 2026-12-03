@@ -8,7 +8,7 @@ import { initConsole, handleConsole } from './console.mjs'
 import { initNotify, handleNotify, tick, deliveries, usage } from './notify.mjs'
 import { credentialVault, rokidProvider } from './provider.mjs'
 import { demoProvider, handleDemo } from './demo.mjs'
-import { listAdminQueue, enqueueAdminDebug } from './admin-queue.mjs'
+import { listAdminQueue, listAdminUsage, enqueueAdminDebug } from './admin-queue.mjs'
 import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
 
 const root = dirname(fileURLToPath(import.meta.url))
@@ -32,7 +32,6 @@ export function readConfig(env = process.env, demo = false) {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
     databaseUrl, plugin: !demo, adminToken: env.ADMIN_TOKEN?.trim() || '',
-    monthlyQuota: 1000, maxApps: 3,
   }
 }
 
@@ -57,6 +56,8 @@ async function readJSON(req) {
 
 const files = new Map([
   ['/', ['public/index.html', 'text/html']],
+  ['/brand/tradewind-push.svg', ['public/brand/tradewind-push.svg', 'image/svg+xml']],
+  ['/brand/tradewind-push.png', ['public/brand/tradewind-push.png', 'image/png']],
   ['/admin', ['public/admin.html', 'text/html']],
   ['/admin/', ['public/admin.html', 'text/html']],
   ['/admin.js', ['public/admin.js', 'text/javascript']],
@@ -78,6 +79,10 @@ async function handleAdmin(ctx) {
   }
   if (req.headers.origin !== undefined && req.headers.origin !== config.origin) {
     throw httpError(403, 'forbidden_origin')
+  }
+  if (url.pathname === '/api/admin/usage') {
+    if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
+    return ctx.json(200, await listAdminUsage(ctx))
   }
   if (url.pathname === '/api/admin/queue') {
     if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
@@ -126,7 +131,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
   }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
   const shared = { db, config, provider, fetchImpl, ...vault,
-    usage: owner => usage(db, owner, config.monthlyQuota), deliveries: owner => deliveries(db, owner) }
+    usage: owner => usage(db, owner), deliveries: owner => deliveries(db, owner) }
 
   const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, async (req, res) => {
     function json(status, data) {
@@ -164,12 +169,17 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
           ['/plugins/lingzhu/ai_plugin.json', '/plugins/lingzhu/openapi.yaml'].includes(url.pathname)) {
         const template = readFileSync(resolve(root, '.' + url.pathname), 'utf8')
         res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/yaml; charset=utf-8' })
+        if (url.pathname.endsWith('.json')) {
+          const manifest = JSON.parse(template)
+          manifest.logo_url = config.origin + new URL(manifest.logo_url).pathname
+          return res.end(JSON.stringify(manifest))
+        }
         return res.end(template.replace(/^  - url: https:\/\/\S+$/m, () => '  - url: ' + config.origin))
       }
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
         const asset = readFileSync(resolve(root, file[0]))
-        res.writeHead(200, { 'Content-Type': file[1] + '; charset=utf-8' })
+        res.writeHead(200, { 'Content-Type': file[1].startsWith('image/') ? file[1] : file[1] + '; charset=utf-8' })
         res.end(asset)
       } else json(404, { error: 'not_found' })
     } catch (error) {

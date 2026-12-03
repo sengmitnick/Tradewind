@@ -17,6 +17,7 @@ const messages = {
   invalid_content: '请输入 1 至 256 字的有效通知文案。',
   idempotency_conflict: '本次操作与已有请求冲突，请查看调试记录。',
   invalid_cursor: '此页已失效，请刷新队列。',
+  invalid_month: '请选择有效的统计月份。',
 }
 
 let token = ''
@@ -71,6 +72,8 @@ function resetLogin(message = '') {
   byId('preview-content').textContent = ''
   for (const field of ['app', 'app-id', 'agent', 'account', 'source']) byId('target-' + field).textContent = ''
   rows.replaceChildren()
+  byId('usage-rows').replaceChildren()
+  byId('usage-data').hidden = true
   byId('notice').textContent = ''
   byId('login').hidden = false
   byId('dashboard').hidden = true
@@ -108,9 +111,31 @@ function drawRow(item) {
   return tr
 }
 
+function drawUsage(data) {
+  for (const key of ['created', 'developers', 'apps']) {
+    byId('usage-' + key).textContent = data[key].toLocaleString('zh-CN')
+  }
+  const sourceLabels = { lingzhu: '灵珠插件', demo: '本地演示', console: '开发者控制台' }
+  const items = data.topApps.map(item => {
+    const tr = el('tr')
+    const app = el('td')
+    app.append(el('strong', '', item.appName), el('span', 'queue-sub queue-id', item.agentId))
+    tr.append(app, el('td', '', sourceLabels[item.source]), el('td', 'mono', item.ownerSuffix),
+      el('td', '', item.created.toLocaleString('zh-CN')))
+    return tr
+  })
+  byId('usage-rows').replaceChildren(...items)
+  byId('usage-table').hidden = !items.length
+  byId('usage-data').hidden = false
+  showMessage('queue-state', items.length ? '' : '这个月没有业务提醒记录。')
+}
+
 async function loadPage(append = false) {
   const sequence = ++loadSequence
-  const params = new URLSearchParams({ view })
+  const isUsage = view === 'usage'
+  byId('usage-panel').hidden = !isUsage
+  byId('usage-data').hidden = true
+  const params = new URLSearchParams(isUsage ? { month: byId('usage-month').value } : { view })
   if (append && cursor) params.set('cursor', cursor)
   if (!append) {
     cursor = ''
@@ -123,11 +148,13 @@ async function loadPage(append = false) {
   byId('more').disabled = true
   showMessage('queue-state', '正在读取…')
   try {
-    const data = await request('/api/admin/queue?' + params)
+    const data = await request((isUsage ? '/api/admin/usage?' : '/api/admin/queue?') + params)
     if (sequence !== loadSequence) return
     byId('dashboard').hidden = false
     byId('logout').hidden = false
     byId('login').hidden = true
+    byId('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN')
+    if (isUsage) { drawUsage(data); return }
     byId('action-head').hidden = view !== 'pending'
     rows.append(...data.items.map(drawRow))
     const empty = rows.childElementCount === 0
@@ -136,10 +163,9 @@ async function loadPage(append = false) {
     showMessage('queue-state', empty ? emptyText : '')
     cursor = data.nextCursor || ''
     byId('pagination').hidden = !cursor
-    byId('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN')
   } catch (error) {
     if (sequence !== loadSequence) return
-    const message = error.status ? error.message : '无法读取队列，请检查网络后重试。'
+    const message = error.status ? error.message : '无法读取数据，请检查网络后重试。'
     if (error.status === 401 || !byId('login').hidden) resetLogin(message)
     else showMessage('queue-state', message, true)
   } finally {
@@ -153,7 +179,7 @@ async function loadPage(append = false) {
 
 function changeView(next, notice = '') {
   view = next
-  for (const name of ['pending', 'debug']) {
+  for (const name of ['pending', 'debug', 'usage']) {
     byId(name).setAttribute('aria-pressed', String(name === view))
   }
   showMessage('notice', notice)
@@ -199,6 +225,9 @@ byId('login').addEventListener('submit', event => {
 })
 byId('logout').addEventListener('click', () => resetLogin())
 byId('pending').addEventListener('click', () => changeView('pending'))
+byId('usage-month').value = new Date().toISOString().slice(0, 7)
+byId('usage-month').addEventListener('change', () => { if (byId('usage-month').validity.valid) void loadPage() })
+byId('usage').addEventListener('click', () => changeView('usage'))
 byId('debug').addEventListener('click', () => changeView('debug'))
 byId('refresh').addEventListener('click', () => loadPage())
 byId('more').addEventListener('click', () => loadPage(true))

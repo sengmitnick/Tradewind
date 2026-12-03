@@ -3,16 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f4f7f5">
-  <title>信风推送 · AIUI 通知平台</title>
+  <meta name="theme-color" content="#f8f5ee">
+  <meta name="description" content="为 Rokid AIUI 应用接入即时与定时通知。灵珠插件免微信登录，应用退出后仍可收到眼镜提醒。SJ 比赛期间完全免费。">
+  <title>信风推送 · Rokid AIUI 眼镜通知服务</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/tradewind-push.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
-<body>
+<body class="site">
   <a class="skip" href="#main">跳到主要内容</a>
   <header id="mast"></header>
-  <main id="main" tabindex="-1" aria-busy="true"><p class="loading" role="status">正在连接通知平台…</p></main>
+  <main id="main" tabindex="-1" aria-busy="true">
+    <noscript>
+      <section class="wrap workspace">
+        <h1>信风推送</h1>
+        <p>让应用退出后的提醒照常抵达 Rokid 眼镜。SJ 比赛期间完全免费。</p>
+        <a href="https://github.com/sengmitnick/Tradewind/tree/main/plugins/lingzhu">灵珠插件接入文档</a>
+        · <a href="https://github.com/sengmitnick/tradewind-todo">信风提醒示例</a>
+      </section>
+    </noscript>
+  </main>
   <div id="feedback" role="status" aria-live="polite"></div>
-  <noscript>请开启 JavaScript 以使用信风推送开发者控制台。</noscript>
 </body>
 </html>

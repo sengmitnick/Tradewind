@@ -7,7 +7,7 @@ import { initNotify, handleNotify, tick, usage, deliveries } from './notify.mjs'
 
 const reminder = { content: 'Activity starts soon', route: 'pages/activity/detail' }
 
-async function setup(t, quota = 100) {
+async function setup(t) {
   const { db, databaseUrl } = await createTestDatabase(t)
   await initConsole(db)
   await db.query(`
@@ -21,7 +21,7 @@ async function setup(t, quota = 100) {
     async verify(_app, _account, code) { return code === 'rokid-proof' },
     async send(app, account, id, content, route, params) { sent.push({ app: app.id, account, id, content, route, params }) },
   }
-  const ctx = { db, config: { monthlyQuota: quota }, provider }
+  const ctx = { db, provider }
   async function post(app, action, data = {}, token) {
     let reply
     const handled = await handleNotify({
@@ -41,7 +41,7 @@ async function setup(t, quota = 100) {
 }
 
 test('consent and upstream verification directly issue a rotating app-scoped token without sending or reserving quota', async t => {
-  const { ctx, post, grant, sent } = await setup(t, 1)
+  const { ctx, post, grant, sent } = await setup(t)
   const input = { accountId: 'u', code: 'rokid-proof', consent: true }
   await assert.rejects(post('alpha', 'subscriptions', { ...input, consent: false }), { code: 'consent_required' })
   await assert.rejects(post('alpha', 'subscriptions', { ...input, code: 'bad' }), { status: 403 })
@@ -50,7 +50,7 @@ test('consent and upstream verification directly issue a rotating app-scoped tok
   assert.deepEqual(other, {})
   assert.match(subscriptionToken, /^[A-Za-z0-9_-]{43}$/)
   assert.equal(sent.length, 0)
-  assert.equal((await usage(ctx.db, 'one', 1)).used, 0)
+  assert.equal((await usage(ctx.db, 'one')).used, 0)
   await assert.rejects(post('beta', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
   const original = await post('alpha', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken)
   const rotated = await grant('alpha')
@@ -58,11 +58,11 @@ test('consent and upstream verification directly issue a rotating app-scoped tok
   await assert.rejects(post('alpha', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
   const replay = await post('alpha', 'reminders', { ...reminder, requestId: 'x' }, rotated.subscriptionToken)
   assert.equal(replay.id, original.id)
-  assert.equal((await usage(ctx.db, 'one', 1)).used, 1)
+  assert.equal((await usage(ctx.db, 'one')).used, 1)
 })
 
-test('idempotent concurrent creation, per-request snapshot, scoped cancellation, and shared owner quota', async t => {
-  const { ctx, post, enroll, sent } = await setup(t, 2)
+test('idempotent concurrent creation, per-request snapshot, scoped cancellation, and shared owner usage', async t => {
+  const { ctx, post, enroll, sent } = await setup(t)
   const a = await enroll('alpha')
   const b = await enroll('beta')
   const data = { ...reminder, requestId: 'event', parameters: { session: 10 }, accountId: 'other' }
@@ -73,8 +73,7 @@ test('idempotent concurrent creation, per-request snapshot, scoped cancellation,
   await assert.rejects(post('alpha', 'reminders', { ...data, sendAt: new Date().toISOString() }, a), { status: 409 })
   await assert.rejects(post('beta', 'reminders/' + id + '/cancel', {}, b), { status: 404 })
   const future = await post('beta', 'reminders', { ...reminder, requestId: 'event', sendAt: '2099-01-01T12:22:00Z' }, b)
-  await assert.rejects(post('alpha', 'reminders', { ...reminder, requestId: 'over quota' }, a), { status: 429 })
-  assert.equal((await usage(ctx.db, 'two', 2)).used, 0)
+  assert.equal((await usage(ctx.db, 'two')).used, 0)
   assert.equal(await tick(ctx), 1)
   const { openCode } = sent.at(-1).params
   assert.match(openCode, /^[A-Za-z0-9_-]{43}$/)
@@ -87,7 +86,7 @@ test('idempotent concurrent creation, per-request snapshot, scoped cancellation,
   assert.equal(opened.status, 'opened')
   assert.equal((await post('alpha', 'reminders/' + id + '/opened', { openCode }, a)).status, 'opened')
   assert.equal((await post('beta', 'reminders/' + future.id + '/cancel', {}, b)).status, 'cancelled')
-  assert.equal((await usage(ctx.db, 'one', 2)).used, 2)
+  assert.equal((await usage(ctx.db, 'one')).used, 2)
   assert.equal((await deliveries(ctx.db, 'two')).length, 0)
   assert.equal((await deliveries(ctx.db, 'one')).length, 2)
 })
@@ -133,7 +132,7 @@ test('worker reclaims expired leases, uses a stable message ID and honors perman
   assert.equal((await deliveries(ctx.db, 'one'))[0].status, 'uncertain')
   await post('alpha', 'reminders/' + id + '/opened', attempts[0].params, token)
   assert.equal((await deliveries(ctx.db, 'one'))[0].attempts, 3)
-  assert.equal((await usage(ctx.db, 'one', 100)).used, 1)
+  assert.equal((await usage(ctx.db, 'one')).used, 1)
 })
 
 test('unsubscribe revokes the token and cancels pending reminders', async t => {
@@ -217,7 +216,7 @@ test('upstream verification is scoped to the registered app credentials and a re
   const { subscriptionToken } = await post('alpha', 'subscriptions', input)
   await assert.rejects(post('beta', 'reminders', { ...reminder, requestId: 'x' }, subscriptionToken), { status: 401 })
   assert.equal(sent.length, 0)
-  assert.equal((await usage(ctx.db, 'one', 100)).used, 0)
+  assert.equal((await usage(ctx.db, 'one')).used, 0)
 })
 
 test('lost final lease is uncertain after recovery and can only be resolved by its original receipt', async t => {
@@ -264,7 +263,7 @@ test('per-message content, route, ordering-independent parameters and time are e
   assert.equal(message.content, data.content)
   assert.equal(message.route, data.route)
   assert.deepEqual(message.params, { ...data.parameters, reminderId: first.id, openCode: message.params.openCode })
-  assert.equal((await usage(ctx.db, 'one', 100)).used, 1)
+  assert.equal((await usage(ctx.db, 'one')).used, 1)
 })
 
 test('invalid payloads reserve no quota and cannot replace provider navigation metadata', async t => {
@@ -283,7 +282,7 @@ test('invalid payloads reserve no quota and cannot replace provider navigation m
     invalid.push({ [key]: 'custom' })
   }
   for (const parameters of invalid) await assert.rejects(send({ parameters }), { code: 'invalid_parameters' })
-  assert.equal((await usage(ctx.db, 'one', 100)).used, 0)
+  assert.equal((await usage(ctx.db, 'one')).used, 0)
   assert.equal((await send({ parameters: { challengeId: 'business-id', confirmationCode: 'business-code' } })).status, 'queued')
 })
 
@@ -323,33 +322,36 @@ test('text-only reminder is delivered after restart without navigation or an ope
     await assert.rejects(post('alpha', 'reminders/' + first.id + '/opened', payload, token), { status: 409, code: 'open_not_supported' })
   }
   assert.equal((await schedule({})).status, 'sent')
-  assert.equal((await usage(restored, 'one', 100)).used, 2)
+  assert.equal((await usage(restored, 'one')).used, 2)
 })
 
 test('every reminder requires a nonblank requestId before it can enter the queue or consume quota', async t => {
-  const { ctx, post, enroll } = await setup(t, 3)
+  const { ctx, post, enroll } = await setup(t)
   const token = await enroll('alpha')
   const body = { content: '喝水' }
   const send = data => post('alpha', 'reminders', data, token)
   for (const fields of [{}, { requestId: null }, { requestId: '' }, { requestId: '   ' }]) {
     await assert.rejects(send({ ...body, ...fields }), { status: 400, code: 'request_id_required' })
   }
-  assert.equal((await usage(ctx.db, 'one', 3)).used, 0)
+  assert.equal((await usage(ctx.db, 'one')).used, 0)
   assert.equal(await tick(ctx), 0)
   const valid = { ...body, requestId: 'water-break-1' }
   assert.equal((await send(valid)).id, (await send(valid)).id)
-  assert.equal((await usage(ctx.db, 'one', 3)).used, 1)
+  assert.equal((await usage(ctx.db, 'one')).used, 1)
 })
 
-test('simultaneous requests from different apps cannot overspend their shared quota', async t => {
-  const { ctx, post, enroll } = await setup(t, 1)
+test('concurrent requests above the planned free allowance record each distinct reminder once', async t => {
+  const { ctx, post, enroll } = await setup(t)
   const [a, b] = await Promise.all([enroll('alpha'), enroll('beta')])
-  const results = await Promise.allSettled([
+  const { month } = await usage(ctx.db, 'one')
+  await ctx.db.query('INSERT INTO notify_quota(owner_id,month,used) VALUES ($1,$2,1000)', ['one', month])
+  const results = await Promise.all([
     post('alpha', 'reminders', { ...reminder, requestId: 'a' }, a),
     post('beta', 'reminders', { ...reminder, requestId: 'b' }, b),
+    post('alpha', 'reminders', { ...reminder, requestId: 'a' }, a),
   ])
-  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
-  assert.deepEqual(results.filter(r => r.status === 'rejected').map(r => r.reason.status), [429])
-  assert.equal((await usage(ctx.db, 'one', 1)).used, 1)
-  assert.equal((await deliveries(ctx.db, 'one')).length, 1)
+  assert.equal(results[0].id, results[2].id)
+  assert.notEqual(results[0].id, results[1].id)
+  assert.deepEqual(await usage(ctx.db, 'one'), { used: 1002, month, limit: null })
+  assert.equal((await deliveries(ctx.db, 'one')).length, 2)
 })

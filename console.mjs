@@ -176,14 +176,14 @@ async function finishWechat(ctx) {
 async function getConsole(ctx, user) {
   const { db, config } = ctx
   const capabilities = {
-    pluginReady: Boolean(config.plugin), demo: localDemo(ctx), maxApps: config.maxApps,
+    pluginReady: Boolean(config.plugin), demo: localDemo(ctx), maxApps: null,
     adminEnabled: Boolean(config.adminToken),
     wechatReady: Boolean(!config.demo && config.wechatId && config.wechatSecret),
   }
   if (!user) {
     return send(ctx, 200, {
       user: null, ...capabilities, apps: [],
-      usage: { used: 0, limit: config.monthlyQuota, month: null }, deliveries: [],
+      usage: { used: 0, limit: null, month: null }, deliveries: [],
     })
   }
   const [apps, usage, deliveries] = await Promise.all([
@@ -210,10 +210,6 @@ async function updateApp(db, ctx, user, id, input) {
   }
   const appId = id || 'app_' + randomUUID().replaceAll('-', '')
   if (!id) {
-    // Serialize this owner's creates before counting, including when they have no apps yet.
-    await db.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [user.id])
-    const { rows } = await db.query('SELECT COUNT(*)::integer AS total FROM apps WHERE owner_id=$1', [user.id])
-    if (rows[0].total >= ctx.config.maxApps) return [429, { error: '已达到应用数量上限' }]
     const cipher = ctx.seal(localDemo(ctx) ? 'demo-only' : sk)
     const inserted = await db.query(`INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher) VALUES($1,$2,$3,$4,$5)
       ON CONFLICT(owner_id,agent_id) DO NOTHING`, [appId, user.id, name, agentId, cipher])

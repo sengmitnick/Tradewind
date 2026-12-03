@@ -50,9 +50,10 @@ async function fixture(t, { token = operator, upstreamStatus = 200 } = {}) {
 }
 
 test('admin page and APIs are disabled without an operator token', async t => {
-  const { base, queue, debug } = await fixture(t, { token: '' })
+  const { base, api, queue, debug } = await fixture(t, { token: '' })
   assert.equal((await fetch(base + '/admin')).status, 404)
   assert.equal((await queue('pending')).status, 404)
+  assert.equal((await api('/api/admin/usage')).status, 404)
   assert.equal((await debug(randomUUID(), { requestId: randomUUID(), content: '测试' })).status, 404)
 })
 
@@ -63,6 +64,7 @@ test('admin queue requires operator authorization, rejects cross-origin writes a
   const payload = { requestId: randomUUID(), content: '测试' }
   for (const token of ['', 'Bearer ' + sk]) {
     assert.equal((await api('/api/admin/queue?view=pending', { headers: { Authorization: token } })).status, 401)
+    assert.equal((await api('/api/admin/usage', { headers: { Authorization: token } })).status, 401)
     assert.equal((await debug(first, payload, { Authorization: token })).status, 401)
   }
   assert.equal((await debug(first, payload, { Origin: 'https://another.test' })).status, 403)
@@ -167,4 +169,36 @@ test('unsubscribe blocks new debug sends and cancels an already queued debug not
   await service.tick()
   assert.equal(sent.length, 0)
   assert.deepEqual((await queue('debug')).data.items.map(item => item.status), ['cancelled'])
+})
+
+test('operator monthly usage groups unique business bookings and excludes debug sends and other months', async t => {
+  const { api, schedule, debug, db } = await fixture(t)
+  const id = await schedule()
+  const { rows: [record] } = await db.query(`SELECT a.owner_id,a.id AS app_id,r.request_id,r.created_at
+    FROM apps a JOIN notify_reminders r ON r.app_id=a.id WHERE r.id=$1`, [id])
+  const month = new Date(Number(record.created_at)).toISOString().slice(0, 7)
+  const replay = await api('/v2/lingzhu/schedule', { body: { agentId: 'lesson-agent', accountId: recipient,
+    developerSk: sk, content: originalContent, route: 'pages/lesson', parameters: { internal: 'private-task-metadata' },
+    sendAt, requestId: record.request_id } })
+  assert.equal(replay.data.id, id)
+  await schedule({ agentId: 'another-agent' })
+  await schedule({ agentId: 'another-agent' })
+  await schedule({ developerSk: 'other-developer-secret', agentId: 'third' })
+  assert.equal((await debug(id, { requestId: randomUUID(), content: '调试' })).status, 201)
+  const usage = await api('/api/admin/usage?month=' + month)
+  assert.equal(usage.status, 200)
+  const { topApps, ...totals } = usage.data
+  assert.deepEqual(totals, { month, created: 4, developers: 2, apps: 3 })
+  assert.equal(topApps.length, 3)
+  assert.deepEqual(topApps[0], { appId: topApps[0].appId, appName: '信风推送 · 灵珠', agentId: 'another-agent',
+    source: 'lingzhu', created: 2, ownerSuffix: record.owner_id.slice(-8) })
+  assert.equal(topApps.find(app => app.agentId === 'lesson-agent').appId, record.app_id)
+  for (const value of [recipient, sk, record.request_id, originalContent, record.owner_id]) {
+    assert.ok(!JSON.stringify(usage.data).includes(value))
+  }
+  assert.deepEqual((await api('/api/admin/usage?month=2000-12')).data,
+    { month: '2000-12', created: 0, developers: 0, apps: 0, topApps: [] })
+  for (const value of ['2026-00','2026-13','invalid']) {
+    assert.equal((await api('/api/admin/usage?month=' + value)).status, 400)
+  }
 })

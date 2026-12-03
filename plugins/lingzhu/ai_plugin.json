@@ -9,7 +9,7 @@
     "sub_type": "",
     "payload": ""
   },
-  "logo_url": "basecloud/prod/coze/plugin_default_icon.png",
+  "logo_url": "https://tradewind.sengclaw.com/brand/tradewind-push.png",
   "api": {
     "type": "openapi"
   },

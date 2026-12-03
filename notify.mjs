@@ -67,10 +67,10 @@ function monthOf(now) {
   return new Date(now).toISOString().slice(0, 7)
 }
 
-export async function usage(db, ownerId, limit) {
+export async function usage(db, ownerId) {
   const month = monthOf(Date.now())
   const { rows } = await db.query('SELECT used FROM notify_quota WHERE owner_id=$1 AND month=$2', [ownerId, month])
-  return { used: rows[0]?.used ?? 0, limit, month }
+  return { used: rows[0]?.used ?? 0, limit: null, month }
 }
 
 export async function deliveries(db, ownerId) {
@@ -82,13 +82,11 @@ export async function deliveries(db, ownerId) {
   return rows.map(({ send_at, ...row }) => ({ ...row, sendAt: new Date(Number(send_at)).toISOString() }))
 }
 
-async function consumeQuota(db, ownerId, limit, now) {
-  if (!Number.isSafeInteger(limit) || limit < 1) fail(429, 'monthly_quota_exceeded')
-  const { rowCount } = await db.query(`
+async function recordUsage(db, ownerId, now) {
+  await db.query(`
     INSERT INTO notify_quota AS q(owner_id,month,used) VALUES ($1,$2,1)
-    ON CONFLICT(owner_id,month) DO UPDATE SET used=q.used+1 WHERE q.used<$3
-  `, [ownerId, monthOf(now), limit])
-  if (!rowCount) fail(429, 'monthly_quota_exceeded')
+    ON CONFLICT(owner_id,month) DO UPDATE SET used=q.used+1
+  `, [ownerId, monthOf(now)])
 }
 
 export async function rateLimit(db, keyParts, max, duration) {
@@ -241,7 +239,7 @@ export async function enqueueReminder(ctx, app, data, authorize) {
           existing.content !== content || existing.parameters !== parameters) fail(409, 'idempotency_conflict')
       return existing
     }
-    await consumeQuota(client, app.owner_id, ctx.config.monthlyQuota, now)
+    await recordUsage(client, app.owner_id, now)
     const id = randomUUID()
     const sendAt = requested ? Date.parse(requested) : now
     await client.query(`

@@ -6,7 +6,6 @@ const errors = {
   subscription_required: '请先订阅通知。',
   invalid_subscription: '当前订阅已失效，请重新订阅。',
   notification_unavailable: '模拟通知发送失败，请再试一次。',
-  monthly_quota_exceeded: '本月通知额度已用完。',
   rate_limited: '操作过于频繁，请稍后再试。',
   demo_session_required: '演示会话已结束，请返回控制台登录。',
   cannot_cancel: '这条提醒已经开始发送，无法取消。',

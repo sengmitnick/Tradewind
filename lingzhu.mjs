@@ -33,17 +33,13 @@ async function limitPluginWrites(ctx) {
   })
 }
 
-async function registerApp(client, ownerId, appId, agentId, cipher, maxApps) {
+async function registerApp(client, ownerId, appId, agentId, cipher) {
+  // Serialize the first registration as well as later retries: a new owner has no row to lock yet.
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('tradewind.lingzhu.owner'), hashtext($1))", [ownerId])
   await client.query(`INSERT INTO users(id,subject,name) VALUES ($1,$2,'灵珠插件开发者')
     ON CONFLICT(id) DO NOTHING`, [ownerId, 'service:' + ownerId])
-  await client.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [ownerId])
-  const { rows: [apps] } = await client.query(`SELECT COUNT(*)::int AS total, BOOL_OR(id=$2) AS registered
-    FROM apps WHERE owner_id=$1`, [ownerId, appId])
-  if (!apps.registered) {
-    if (apps.total >= maxApps) fail(429, 'app_limit_exceeded')
-    await client.query(`INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher)
-      VALUES ($1,$2,'信风推送 · 灵珠',$3,$4)`, [appId, ownerId, agentId, cipher])
-  }
+  await client.query(`INSERT INTO apps(id,owner_id,name,agent_id,sk_cipher)
+    VALUES ($1,$2,'信风推送 · 灵珠',$3,$4) ON CONFLICT(id) DO NOTHING`, [appId, ownerId, agentId, cipher])
 }
 
 async function prepare(ctx, agentId, data) {
@@ -73,7 +69,7 @@ async function prepare(ctx, agentId, data) {
     const cipher = ctx.seal(sk)
     await verifyAccount(ctx.provider, { id: appId, agent_id: agentId, sk_cipher: cipher }, account, code)
     // Only verified credentials reach storage. Distinct credentials can never overwrite each other.
-    await registerApp(client, ownerId, appId, agentId, cipher, ctx.config.maxApps)
+    await registerApp(client, ownerId, appId, agentId, cipher)
     // A random, unexposed token hash marks an active plugin subscription. Keep an existing device
     // token (and all outstanding tickets) valid when preparing a second reminder for this person.
     const { rows: [sub] } = await client.query(`
@@ -138,7 +134,7 @@ async function scheduleWithRequestId(ctx, agentId, data) {
   // when the worker delivers the message; queued is not a delivery receipt.
   const payload = { ...data, sendAt: data.sendAt === '' || data.sendAt === null ? undefined : data.sendAt }
   const { reminder } = await enqueueReminder(ctx, app, payload, async client => {
-    await registerApp(client, ownerId, appId, agentId, ctx.seal(sk), ctx.config.maxApps)
+    await registerApp(client, ownerId, appId, agentId, ctx.seal(sk))
     // registerApp holds the owner lock through commit, serializing first use
     // of an ID even when concurrent retries name different recipients.
     const { rows: [prior] } = await client.query(`

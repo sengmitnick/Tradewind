@@ -29,12 +29,6 @@ function btn(label, action, className = 'button') {
   return button
 }
 
-function signal(className) {
-  const mark = el('span', className, ...Array.from({ length: 5 }, () => el('i')))
-  mark.setAttribute('aria-hidden', 'true')
-  return mark
-}
-
 function toast(message) {
   clearTimeout(toastTimer)
   feedback.textContent = message
@@ -64,7 +58,8 @@ async function load() {
     if (current !== loadNumber) return
     main.replaceChildren(el('section', 'wrap workspace',
       el('h1', '', '暂时无法连接平台'), el('p', 'note', error.message),
-      el('div', 'actions', btn('重新连接', load))))
+      el('div', 'actions', btn('重新连接', load),
+        link('查看灵珠接入文档', pluginDocsUrl), link('查看信风提醒示例', exampleUrl))))
   } finally {
     main.setAttribute('aria-busy', 'false')
   }
@@ -83,55 +78,148 @@ async function loginAction(button, path) {
   }
 }
 
+const logoUrl = '/brand/tradewind-push.svg'
+const exampleUrl = 'https://github.com/sengmitnick/tradewind-todo'
+const pluginDocsUrl = 'https://github.com/sengmitnick/Tradewind/tree/main/plugins/lingzhu'
+
+function logo(className) {
+  const image = el('img', className)
+  image.src = logoUrl
+  image.alt = ''
+  return image
+}
+
+function arrow(label, href, className = 'text-link', symbol = '→') {
+  const anchor = link(label, href, className)
+  const icon = el('span', 'arrow', symbol)
+  icon.setAttribute('aria-hidden', 'true')
+  anchor.append(icon)
+  return anchor
+}
+
 function renderNav(path) {
-  const brand = link('', '#', 'brand')
+  const brand = link('', '#home', 'brand')
   brand.setAttribute('aria-label', '信风推送首页')
-  brand.append(signal('mark'), '信风推送', el('span', 'brand-type', 'AIUI Notify'))
+  brand.append(logo('brand-symbol'), el('span', 'brand-lockup',
+    el('strong', '', '信风推送'), el('span', 'brand-en', 'Tradewind Push')))
   const nav = el('nav', 'nav')
   nav.setAttribute('aria-label', '导航')
-  if (model.user) nav.append(link('控制台', '#'))
-  nav.append(link('接入文档', '#guide'), link('定价', '#plan'))
+  nav.append(link('接入文档', '#guide'), link('方案与定价', '#plan'))
   if (model.adminEnabled) nav.append(link('队列管理', '/admin'))
+  if (model.user || model.demo || model.wechatReady) nav.append(link('开发者控制台', '#console'))
+  if (model.user) nav.append(btn('退出登录', e => loginAction(e.currentTarget, '/auth/logout'), 'subtle'))
   nav.querySelectorAll('a').forEach(anchor => {
-    if (anchor.getAttribute('href') === '#' + path) anchor.setAttribute('aria-current', 'page')
+    const current = path || (model.user ? 'console' : 'home')
+    if (anchor.hash === '#' + current || (current === 'sdk' && anchor.hash === '#guide')) {
+      anchor.setAttribute('aria-current', 'page')
+    }
   })
-  if (model.user) {
-    nav.append(btn('退出登录', event => loginAction(event.currentTarget, '/auth/logout'), 'subtle'))
-  }
   mast.replaceChildren(el('div', 'bar', brand, nav))
 }
 
-function plan() {
-  return el('section', 'panel plan',
-    el('div', 'plan-title', el('p', 'eyebrow', '免费版'), el('div', 'price',
-      el('strong', '', '¥0'), el('span', 'muted', '/ 月'))),
-    el('div', 'plan-details',
-      el('p', '', el('strong', 'stat', nfmt.format(model.usage.limit)), '条通知 / 月'),
-      el('p', '', el('strong', 'stat', String(model.maxApps ?? 3)), '个应用 / 开发者'),
-      el('p', 'note', '所有应用共用额度，按 UTC 自然月重置。每次新建业务提醒计 1 条。订阅免费，使用相同 requestId 重发同一请求只计一次，平台投递重试不另计。额度用完后暂停新增，无自动扣费。')))
+function plans() {
+  return el('div', 'plans',
+    el('section', 'plan-card competition-plan',
+      el('h2', '', 'SJ 比赛期间'), el('p', 'plan-price', '完全免费'),
+      el('p', '', '所有开发者均可使用。接入应用数量和创建提醒条数均不限，实际用量照常记录。'),
+      arrow('接入灵珠插件', '#guide')),
+    el('section', 'plan-card',
+      el('h2', '', '未来免费版'), el('p', 'plan-price', '¥0', el('small', '', ' / 月')),
+      el('ul', 'plan-features', el('li', '', '每位开发者最多接入 3 个应用'),
+        el('li', '', '每月共享 1,000 条提醒额度')),
+      el('p', 'note', '按 UTC 自然月统计，同一条提醒重试只计一次。')),
+    el('section', 'plan-card',
+      el('h2', '', '未来付费版'), el('p', 'plan-price pending-price', '¥？？？', el('small', '', ' / 月')),
+      el('p', '', '价格与套餐额度待定。付费功能上线后，可通过微信登录开发者控制台，选择套餐并付款。')))
+}
+
+function reminderPreview() {
+  const artwork = logo('preview-art')
+  const time = el('time', 'preview-time')
+  const message = el('p', 'preview-message')
+  const state = el('span', 'preview-state')
+  const card = el('div', 'preview-card',
+    el('div', 'preview-card-top', el('span', 'preview-app', el('i', 'status-dot'), '信风提醒'), time),
+    message, state)
+  card.setAttribute('aria-live', 'polite')
+  const stages = el('div', 'preview-stages')
+  stages.setAttribute('role', 'group')
+  stages.setAttribute('aria-label', '切换示例时刻')
+  const samples = [
+    { at: '14:00', name: '语音预约', message: '两分钟后提醒我发资料', state: '预约成功 · 可以退出应用' },
+    { at: '14:02', name: '提醒到达', message: '该发资料了', state: '眼镜收到定时通知' },
+  ]
+  function select(index) {
+    for (const [i, button] of Array.from(stages.children).entries()) {
+      button.setAttribute('aria-pressed', String(i === index))
+    }
+    const sample = samples[index]
+    time.textContent = sample.at
+    time.dateTime = sample.at
+    message.textContent = sample.message
+    state.textContent = sample.state
+  }
+  samples.forEach((sample, i) => {
+    const button = btn('', () => select(i), 'stage')
+    button.append(el('span', 'stage-marker'), el('span', '', sample.name), el('time', '', sample.at))
+    stages.append(button)
+  })
+  select(0)
+  const figure = el('figure', 'preview',
+    el('figcaption', 'preview-heading', '信风提醒', el('span', '', '眼镜通知示例')),
+    artwork, card, stages)
+  return figure
+}
+
+function pluginGuide() {
+  const resources = el('div', 'guide-actions', arrow('完整工作流配置', pluginDocsUrl, 'button primary', '↗'))
+  if (model.pluginReady) {
+    resources.append(link('插件描述 JSON', '/plugins/lingzhu/ai_plugin.json', 'button'),
+      link('OpenAPI YAML', '/plugins/lingzhu/openapi.yaml', 'button'))
+  }
+  const steps = [
+    ['导入插件', '在灵珠资源库创建云侧插件，填入服务地址，将插件描述 JSON 和 OpenAPI YAML 分别粘贴到导入编辑器。'],
+    ['绑定应用与账号', '在私有工作流中固定 AIUI 智能体 ID，将所属开发者的 Rokid SK 绑定为私密参数，收件人取当前会话的 Rokid 账号。'],
+    ['预约并查看结果', '用 prepareReminder 领取请求 ID，用户确认后用 scheduleReminder 提交文案与时间。用 listReminders 查看记录，用 cancelReminder 取消待发送的提醒。'],
+  ]
+  return el('section', 'panel plugin-guide', el('h2', '', '通过灵珠工作流接入'),
+    el('p', 'note', '用自己的 Rokid 开发者凭据即可接入，无需微信登录。'),
+    model.pluginReady ? codeBox('插件服务地址', location.origin, '复制地址') : null,
+    el('ol', 'plugin-steps', ...steps.map(([name, copy]) =>
+      el('li', '', el('h3', '', name), el('p', '', copy)))),
+    resources, arrow('查看「信风提醒」示例项目', exampleUrl, 'text-link', '↗'))
 }
 
 function home() {
+  const intro = el('div', 'hero-copy',
+    link('SJ 比赛期间完全免费', '#plan', 'competition-link'),
+    el('h1', '', '应用退出，', el('br'), el('span', '', '提醒照常抵达。')),
+    el('p', 'lead', '在灵珠工作流里约好时间，信风就会把提醒送到 Rokid 眼镜。给自己的 AIUI 应用接入通知，无需再买服务器、为通知服务备案域名。'),
+    el('div', 'actions', arrow('接入灵珠插件', '#guide', 'button primary'),
+      arrow('查看示例应用', exampleUrl, 'text-link', '↗')))
+  const workflow = el('section', 'workflow', el('div', 'workflow-heading',
+    el('h2', '', '一条提醒，如何抵达眼镜？'), arrow('查看接入文档', '#guide')),
+    el('ol', 'journey',
+      el('li', '', el('span', 'journey-actor', 'AIUI 应用'), el('h3', '', '说出事项和时间'),
+        el('p', '', '用户在眼镜上预约一条提醒，应用把内容和当前账号交给工作流。')),
+      el('li', '', el('span', 'journey-actor', '灵珠工作流'), el('h3', '', '调用信风插件'),
+        el('p', '', '工作流领取请求 ID，再向信风提交预约。网络重试也只创建一条提醒。')),
+      el('li', '', el('span', 'journey-actor', '信风推送'), el('h3', '', '到点送往眼镜'),
+        el('p', '', '应用退出后，信风继续按时投递。通知可显示文字，也可点开指定页面。'))))
+  return el('div', 'wrap home', el('section', 'hero', intro, reminderPreview()), workflow,
+    el('section', 'home-offer', el('div', '', el('h2', '', 'SJ 比赛期间完全免费'),
+      el('p', '', '不限应用数量和提醒条数。灵珠插件直接接入，无需微信登录。')),
+      arrow('查看方案与定价', '#plan')))
+}
+
+function loginPage() {
   const actions = el('div', 'actions')
-  if (model.wechatReady !== false && !model.demo) {
-    actions.append(link('微信扫码登录', '/auth/wechat', 'button primary'))
-  }
-  if (model.pluginReady) {
-    actions.append(link('灵珠插件配置', '/plugins/lingzhu/ai_plugin.json', 'button'),
-      link('OpenAPI 定义', '/plugins/lingzhu/openapi.yaml', 'button'))
-  }
+  if (!model.demo && model.wechatReady) actions.append(link('微信扫码登录', '/auth/wechat', 'button primary'))
   if (model.demo) actions.append(btn('进入本地演示', event => loginAction(event.currentTarget, '/auth/demo'), 'button primary'))
-  const intro = el('div', '', el('p', 'eyebrow', 'AIUI Notify / 开发者平台'),
-    el('h1', '', '给眼镜应用', el('br'), '接上通知'),
-    el('p', 'lead', '用一个 POST 向 Rokid 眼镜发送文字提醒。支持定时投递，也可以指定用户点击后打开的应用页面。'), actions)
-  if (model.pluginReady) intro.append(el('p', 'note', '在灵珠创建插件时，将这两份文件分别粘贴到 JSON 和 YAML 编辑框。'))
-  const preview = el('div', 'visual', el('span', 'hud-label', 'ROKID GLASSES'),
-    el('div', 'hud',
-      el('div', 'hud-top', el('span', '', '练习提醒'), signal('signal')),
-      el('p', 'hud-title', '继续上次的练习'),
-      el('p', 'hud-detail', '点开通知，返回练习页面')),
-    el('span', 'hud-caption', '眼镜通知示例'))
-  return el('div', 'wrap home', el('section', 'hero', intro, preview), el('div', 'section', plan()))
+  return el('div', 'wrap workspace', crumb('返回首页', '#home'), el('h1', '', '开发者控制台'),
+    el('p', 'lead', model.demo ? '进入本地演示，创建应用并试送一条提醒。' : model.wechatReady ?
+      '使用微信登录，管理 SDK 接入的应用、查看提醒记录和用量。' : '当前站点尚未启用微信登录。'),
+    actions, arrow('免登录接入灵珠插件', '#guide'))
 }
 
 const statusNames = {
@@ -165,10 +253,7 @@ function detailUrl(id) {
 }
 
 function appList() {
-  const atLimit = model.apps.length >= (model.maxApps ?? 3)
-  const head = el('div', 'section-heading', el('h2', '', '我的应用'))
-  if (!atLimit) head.append(link('新建应用', '#new', 'button primary small'))
-  else head.append(el('span', 'note', '已达到应用数量上限'))
+  const head = el('div', 'section-heading', el('h2', '', '我的应用'), link('新建应用', '#new', 'button primary small'))
   const list = el('div', 'list')
   for (const app of model.apps) {
     list.append(el('div', 'app-row',
@@ -179,21 +264,15 @@ function appList() {
   return el('section', 'panel', head, list)
 }
 
-function metric(label, value, hint, progress) {
-  const panel = el('div', 'panel metric', el('span', 'meta', label), el('strong', 'stat', value), el('p', 'note', hint))
-  if (progress) panel.append(progress)
-  return panel
+function metric(label, value, hint) {
+  return el('div', 'panel metric', el('span', 'meta', label), el('strong', 'stat', value), el('p', 'note', hint))
 }
 
 function dashboard() {
-  const { used, limit, month } = model.usage
-  const progress = el('progress')
-  progress.setAttribute('aria-label', '本月额度已用比例')
-  progress.value = used
-  progress.max = limit
-  const totals = el('div', 'kpis', metric('本月已用通知', nfmt.format(used) + ' / ' + nfmt.format(limit),
-    (month || '') + ' · UTC 自然月', progress),
-    metric('已接入应用', model.apps.length + ' / ' + (model.maxApps ?? 3), '同一开发者下的应用共享通知额度'))
+  const { used, month } = model.usage
+  const totals = el('div', 'kpis', metric('本月创建提醒', nfmt.format(used) + ' 条',
+    (month || '') + ' · UTC 自然月，同一条提醒重试只计一次'),
+    metric('已接入应用', model.apps.length + ' 个', 'SJ 比赛期间完全免费，应用和提醒数量不限'))
   const subtitle = model.demo ? '当前为本地模拟环境，通知会进入模拟收件箱。' : '管理应用凭据，查看通知用量和眼镜提醒的投递状态。'
   const info = el('div', '', el('p', 'eyebrow', model.user.name), el('h1', '', '开发者控制台'), el('p', 'note', subtitle))
   const heading = el('div', 'section-heading', info)
@@ -258,18 +337,18 @@ function appForm(app) {
     el('h1', '', app ? '编辑应用' : '新建应用'), form)
 }
 
-function codeBox(title, code) {
-  const copy = btn('复制', async () => {
+function codeBox(title, code, label = '复制代码') {
+  const copy = btn(label, async () => {
     try {
       await navigator.clipboard.writeText(code)
-      toast('代码已复制')
+      toast('已复制到剪贴板')
     } catch {
       const selection = window.getSelection()
       const range = document.createRange()
       range.selectNodeContents(codeNode)
       selection.removeAllRanges()
       selection.addRange(range)
-      toast('代码已选中，可使用系统复制快捷键')
+      toast('内容已选中，可使用系统复制快捷键')
     }
   }, 'button small')
   const codeNode = el('code', '', code)
@@ -344,10 +423,18 @@ function render() {
   const path = location.hash.slice(1)
   renderNav(path)
   let content
-  if (path === 'guide') {
-    content = el('div', 'wrap guide', crumb('返回首页'), el('h1', '', '接入文档'), guideContent())
+  if (path === 'home') {
+    content = home()
+  } else if (path === 'guide') {
+    content = el('div', 'wrap guide workspace', crumb('返回首页', '#home'), el('h1', '', '接入文档'), pluginGuide(),
+      el('section', 'panel', el('h2', '', 'SDK 与 HTTP 接口'), el('p', 'note', '已在控制台创建应用的开发者，也可从 AIUI 应用直接提交提醒。'),
+        arrow('查看 SDK 接入文档', '#sdk')))
+  } else if (path === 'sdk') {
+    content = el('div', 'wrap guide workspace', crumb('返回接入文档', '#guide'), el('h1', '', 'SDK 与 HTTP 接口'), guideContent())
   } else if (path === 'plan') {
-    content = el('div', 'wrap workspace', crumb('返回首页'), el('h1', '', '定价与额度'), el('div', 'section', plan()))
+    content = el('div', 'wrap workspace pricing-page', crumb('返回首页', '#home'), el('h1', '', '方案与定价'), plans())
+  } else if (path === 'console' && !model.user) {
+    content = loginPage()
   } else if (!model.user) {
     content = home()
   } else if (path === 'new') {
@@ -361,9 +448,11 @@ function render() {
     content = dashboard()
   }
   main.replaceChildren(content)
-  document.title = (content.querySelector('h1')?.textContent || '信风推送') + ' · AIUI Notify'
+  document.title = content.classList.contains('home') ? '信风推送 · Rokid AIUI 眼镜通知服务' :
+    (content.querySelector('h1')?.textContent || '开发者平台') + ' · 信风推送'
 }
 
+main.append(el('p', 'loading', '正在连接通知平台…'))
 window.addEventListener('hashchange', () => {
   render()
   window.scrollTo(0, 0)

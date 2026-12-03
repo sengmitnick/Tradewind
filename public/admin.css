@@ -35,3 +35,13 @@ dialog::backdrop { background: #1232286b; }
   #queue-table td { border: 0; padding: .22rem 0; }
   #queue-table td:last-child .button { margin-top: .2rem; }
 }
+
+#usage-panel { margin-top: 1.25rem; }
+#usage-month { margin-left: .3rem; font: inherit; }
+.usage-totals { display: flex; flex-wrap: wrap; gap: 1rem 2.4rem; margin: 1.25rem 0 .5rem; }
+.usage-totals dt { color: var(--muted); font-size: .9rem; }
+.usage-totals dd { margin: .2rem 0; font-size: 1.65rem; font-variant-numeric: tabular-nums; }
+#usage-table { width: 100%; table-layout: fixed; margin-top: 1.25rem; }
+#usage-table caption { text-align: left; font-weight: 600; margin-bottom: .6rem; }
+#usage-table td, #usage-table th { overflow-wrap: anywhere; white-space: normal; }
+#usage-table th:first-child { width: 38%; }
