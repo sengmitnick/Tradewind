@@ -8,25 +8,13 @@
 
 在「信风提醒」示例里，可以说「两分钟后提醒我发资料」，确认后退出应用，等眼镜收到通知。也可以问「我有哪些提醒」，选中一条待发送提醒并确认取消。[查看 AIUI 示例](https://github.com/sengmitnick/tradewind-todo)
 
-<details>
-<summary>维护「信风提醒」示例时的工作流配置</summary>
+## 从工作流调用市场工具
 
-示例使用同一个市场插件中的 `invokeReminderWorkflow` 工具。工作流依次连接「开始」、`get_account_info`、`invokeReminderWorkflow`、「结束」。
+| 场景 | 在画布上添加的「信风推送」工具 | 接线 |
+| --- | --- | --- |
+| 领取编号 | `prepareReminder` | 传入 AIUI 应用的 `agentId` 和本次预约的 `operationId`，保存返回的 `requestId`。 |
+| 预约 | `scheduleReminder` | 传入原 `requestId`、当前收件人、提醒内容和发送时间。同一次提交重试复用相同输入。 |
+| 查列表 | `listReminders` | 将 `accountId` 绑定到当前会话的账号。继续翻页时沿用查询条件并传回 `nextCursor`。 |
+| 取消 | `cancelReminder` | 确认后，传入当前收件人和选中提醒的 `id`。 |
 
-| 位置 | 配置 |
-| --- | --- |
-| `question` | 引用开始节点的 `USER_INPUT`，原样转发 |
-| `accountId` | 引用 `get_account_info.accountId` |
-| `agentId`、`developerSk` | 在私有节点中配置 AIUI 智能体 ID 与该开发者的 SK |
-| 结束节点 | 选择「返回文本」，将 `output` 绑定到工具的 `reply`，输出 `{{output}}` 并开启流式输出 |
-
-发布工作流并绑定到调用它的灵珠智能体，再发布智能体。将该灵珠智能体的 Bot ID 填入示例配置的 `workflowAgentId`。首次连接时，示例发送纯文本「查询」，预期输出为两行：
-
-```text
-TRADEWIND_RESULT
-{"protocol":"tradewind-reminders-v1"}
-```
-
-示例的 `prepare`、`schedule`、`list`、`cancel` 命令及对应回包见[应用与工作流协议](https://github.com/sengmitnick/tradewind-todo#页面与工作流如何配合)。
-
-</details>
+「信风提醒」示例还负责解释眼镜发来的指令、选择分支、处理语音确认和展示结果。复制示例时，请在自己的灵珠空间配置通知所属的 AIUI 智能体及开发者凭据。[示例工作流与接线说明](https://github.com/sengmitnick/tradewind-todo#配置工作流与演示包)
