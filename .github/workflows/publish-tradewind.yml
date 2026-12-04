@@ -122,7 +122,14 @@ jobs:
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
           docker exec tradewind-smoke /opt/glance-venv/bin/python -m unittest discover -s omni_sidecar -t .
-          curl -fsS -X POST http://127.0.0.1:4387/v1/glance/pair | jq -e '(.userCode | test("^[0-9]{6}$")) and (.deviceCode | length > 20)'
+          glance=http://127.0.0.1:4387/v1/glance/calls
+          call=$(curl -fsS -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+            -H "X-Glance-Install: $(cat /proc/sys/kernel/random/uuid)" \
+            -d '{"mimeType":"video/mp4"}' "$glance")
+          id=$(jq -er '.id | select(length > 0)' <<< "$call")
+          token=$(jq -er '.token | select(length >= 32)' <<< "$call")
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $token" "$glance/$id")" = 204
           curl -fsS http://127.0.0.1:4387/api/console | jq -e '.pluginReady and (.maxApps == null) and (.usage.limit == null)'
           curl -fsS http://127.0.0.1:4387/brand/tradewind-push.svg > /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4387/admin)" = 404

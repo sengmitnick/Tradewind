@@ -1,7 +1,8 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 
-const pairSeconds = 300
-const deviceSeconds = 43_200
+const legacyProofSeconds = 300
+const legacyDeviceSeconds = 43_200
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const hour = 3_600_000
 const chunkBytes = 2 * 1024 * 1024
 const sidecarOrigin = 'http://127.0.0.1:18770'
@@ -69,65 +70,59 @@ async function readChunk(req) {
 }
 
 export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now } = {}) {
-  const pairs = new Map() // Indexed by a human-readable, short-lived approval code.
-  const proofs = new Map()
-  const devices = new Map()
+  const tickets = new Map()
   const calls = new Map()
-  const admissionsByIp = new Map()
   const sign = (scope, value) => createHmac('sha256', secret).update(scope + '/' + value).digest('hex')
 
   function sweep(now) {
-    for (const [code, pair] of pairs) if (pair.until <= now) {
-      pairs.delete(code)
-      proofs.delete(pair.proof)
-    }
-    for (const [ip, quota] of admissionsByIp) if (quota.until <= now) admissionsByIp.delete(ip)
-    for (const [owner, device] of devices) if (device.until <= now) devices.delete(owner)
+    for (const [grant, ticket] of tickets) if (ticket.at + hour <= now) tickets.delete(grant)
     for (const [id, call] of calls) if (call.until <= now) calls.delete(id)
   }
 
-  function beginPair(ctx) {
-    const now = clock()
-    sweep(now)
-    // Trust the TCP peer only. Network-provided forwarding headers may be spoofed.
-    const ip = ctx.req.socket.remoteAddress || 'unknown'
-    const quota = admissionsByIp.get(ip) || { used: 0, until: expires(now, pairSeconds) }
-    if (quota.used >= 10 || pairs.size >= 128 || devices.size >= 256) throw error(429, 'pair_limit')
-    quota.used++
-    admissionsByIp.set(ip, quota)
-    let code
-    do { code = String(randomInt(1_000_000)).padStart(6, '0') } while (pairs.has(code))
-    const deviceCode = randomBytes(32).toString('base64url')
-    const proof = sign('proof', deviceCode)
-    const pair = { proof, until: expires(now, pairSeconds) }
-    pairs.set(code, pair)
-    proofs.set(proof, pair)
-    return ctx.json(201, { userCode: code, deviceCode, expiresIn: pairSeconds })
+  // Version 0.1.7 polls once with a proof, then uses the returned device bearer for 12 hours.
+  // Both values are signed so restarting the gateway needs no pending approval records.
+  function legacyToken(kind, payload) {
+    return payload + '-' + sign('legacy-' + kind, payload)
   }
 
-  async function approve(ctx) {
-    requireMethod(ctx.req, 'POST')
-    const code = (await ctx.body())?.code
-    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw error(400, 'invalid_pair_code')
-    const now = clock()
-    sweep(now)
-    const pair = pairs.get(code)
-    if (!pair) throw error(410, 'pair_expired')
-    if (!pair.deviceToken) {
-      if (devices.size >= 256) throw error(429, 'pair_limit')
-      pair.deviceToken = randomBytes(32).toString('base64url')
-      pair.deviceUntil = expires(now, deviceSeconds)
-      devices.set(sign('owner', pair.deviceToken), { until: pair.deviceUntil, grants: new Map() })
+  function readLegacy(token, kind, ttl, status, code) {
+    const match = /^(\d{1,12}-[0-9a-f]{32})-([0-9a-f]{64})$/.exec(token)
+    if (!match || !timingSafeEqual(Buffer.from(match[2], 'hex'), Buffer.from(sign('legacy-' + kind, match[1]), 'hex'))) {
+      throw error(status, code)
     }
-    return ctx.json(200, { approved: true })
+    const issued = Number(match[1].split('-')[0])
+    const age = Math.floor(clock() / 1000) - issued
+    if (age < 0 || age >= ttl) throw error(status, code)
+    return { payload: match[1], age }
   }
 
-  function check(ctx) {
-    const pair = proofs.get(sign('proof', bearer(ctx.req)))
-    const now = clock()
-    if (!pair || pair.until <= now) throw error(410, 'pair_expired')
-    if (!pair.deviceToken) return ctx.json(202, { pending: true })
-    return ctx.json(200, { deviceToken: pair.deviceToken, expiresIn: Math.ceil((pair.deviceUntil - now) / 1000) })
+  function beginLegacy(ctx) {
+    const payload = Math.floor(clock() / 1000) + '-' + randomBytes(16).toString('hex')
+    return ctx.json(201, {
+      deviceCode: legacyToken('proof', payload), userCode: String(randomInt(1_000_000)).padStart(6, '0'),
+      expiresIn: legacyProofSeconds,
+    })
+  }
+
+  function checkLegacy(ctx) {
+    const { payload, age } = readLegacy(bearer(ctx.req), 'proof', legacyProofSeconds, 410, 'pair_expired')
+    return ctx.json(200, { deviceToken: legacyToken('device', payload), expiresIn: legacyDeviceSeconds - age })
+  }
+
+  function callOwner(req, key) {
+    if (req.headers.authorization !== undefined) {
+      const { payload } = readLegacy(bearer(req), 'device', legacyDeviceSeconds, 401, 'device_unauthorized')
+      return sign('legacy-owner', payload)
+    }
+    const install = req.headers['x-glance-install']
+    if (install !== undefined) {
+      if (typeof install !== 'string' || !uuidV4.test(install)) throw error(400, 'invalid_install_id')
+      return sign('install', install.toLowerCase())
+    }
+    // Minimal clients can supply just an unpredictable key. Their retries share a call,
+    // while clients behind the same reverse proxy keep separate call credentials.
+    if (!uuidV4.test(key)) throw error(400, 'random_idempotency_key_required')
+    return sign('anonymous', key)
   }
 
   async function forward(path, method, headers, body) {
@@ -144,27 +139,26 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
   }
 
   async function createCall(ctx) {
-    const owner = sign('owner', bearer(ctx.req))
-    const device = devices.get(owner)
-    if (!device || device.until <= clock()) throw error(401, 'device_unauthorized')
     const key = ctx.req.headers['idempotency-key']
     if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(key)) throw error(400, 'invalid_idempotency_key')
     if ((ctx.req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') throw error(415, 'json_required')
     const mime = mimeType(parseJson(await readInput(ctx.req, 4096))?.mimeType)
+    const owner = callOwner(ctx.req, key)
     const grant = sign('grant', owner + '/' + key)
     const now = clock()
-    if (device.until <= now) throw error(401, 'device_unauthorized')
-    for (const [id, attempt] of device.grants) if (attempt.at + hour <= now) device.grants.delete(id)
-    const existing = device.grants.get(grant)
+    sweep(now)
+    const existing = tickets.get(grant)
     if (existing?.call) {
       const call = existing.call
       if (call.closed || call.until <= now) throw error(410, 'call_expired')
       // The worker supplies the current sequence and rejects a call that timed out while idle.
-    } else if (!existing && device.grants.size >= 5) {
+    } else if (!existing && (tickets.size >= 30 || [...tickets.values()].filter(ticket => ticket.owner === owner).length >= 5)) {
       throw error(429, 'call_limit')
     }
-    const ticket = existing || { at: now }
-    device.grants.set(grant, ticket)
+    // Reserve before the asynchronous sidecar request. Ambiguous timeouts can be retried
+    // with the same key without opening another slot or charging the quota twice.
+    const ticket = existing || { at: now, owner }
+    tickets.set(grant, ticket)
     if (!ticket.pending) {
       ticket.pending = forward('/calls', 'POST', {
         'Content-Type': 'application/json', 'X-Omni-Owner': owner, 'X-Omni-Grant': grant,
@@ -174,12 +168,11 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
           if (!/^[A-Za-z0-9_-]{16,96}$/.test(id || '') || !/^[A-Za-z0-9_-]{32,128}$/.test(token || '') ||
               !Number.isInteger(expiresIn) || expiresIn < 0 || expiresIn > 300) throw error(502, 'invalid_call_receipt')
           if (!ticket.call) {
-            sweep(clock())
             ticket.call = { hashedToken: digest(token), until: expires(clock(), expiresIn + 15), uploads: 0, polls: 0 }
             calls.set(id, ticket.call)
           }
-        } else if (!ticket.call && result.status < 500) {
-          device.grants.delete(grant)
+        } else if (!ticket.call) {
+          tickets.delete(grant)
         }
         return result
       }).finally(() => { ticket.pending = null })
@@ -234,7 +227,7 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key, X-Glance-Install',
         'Access-Control-Max-Age': '600',
       })
       return res.end()
@@ -246,7 +239,7 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
         const body = (await readInput(req, 128)).toString('utf8').trim()
         if (body && !/^\{\s*\}$/.test(body)) throw error(400, 'empty_body_required')
       }
-      return path === '/pair' ? beginPair(ctx) : check(ctx)
+      return path === '/pair' ? beginLegacy(ctx) : checkLegacy(ctx)
     }
     if (path === '/calls') {
       requireMethod(req, 'POST')
@@ -256,5 +249,5 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     if (!match) throw error(404, 'not_found')
     return useCall(ctx, match)
   }
-  return { handle, approve }
+  return { handle }
 }

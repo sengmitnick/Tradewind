@@ -142,7 +142,6 @@ async function handleAdmin(ctx) {
   if (!await hasAdminAccess(ctx)) throw httpError(401, 'admin_unauthorized')
   if ((req.headers.origin !== undefined || (!req.headers.authorization && req.method !== 'GET')) &&
       req.headers.origin !== config.origin) throw httpError(403, 'forbidden_origin')
-  if (url.pathname === '/api/admin/glance/pair' && ctx.glance) return ctx.glance.approve(ctx)
   if (url.pathname === '/api/admin/usage') {
     if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
     return ctx.json(200, await listAdminUsage(ctx))
@@ -197,7 +196,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
   }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
   const glance = config.glanceSecret ? createGlanceRelay(config.glanceSecret, { fetchImpl }) : null
-  const shared = { db, config, provider, fetchImpl, glance, ...vault,
+  const shared = { db, config, provider, fetchImpl, ...vault,
     usage: owner => usage(db, owner), deliveries: owner => deliveries(db, owner) }
 
   const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, async (req, res) => {
@@ -260,10 +259,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
       }
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
-        let asset = readFileSync(resolve(root, file[0]))
-        if (glance && file[0] === 'public/admin.html') {
-          asset = asset.toString('utf8').replace('id="glance-pair" hidden', 'id="glance-pair"')
-        }
+        const asset = readFileSync(resolve(root, file[0]))
         res.writeHead(200, { 'Content-Type': file[1].startsWith('image/') ? file[1] : file[1] + '; charset=utf-8' })
         res.end(asset)
       } else json(404, { error: 'not_found' })
