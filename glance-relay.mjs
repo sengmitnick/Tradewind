@@ -202,8 +202,10 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
       requireMethod(req, 'GET')
       const after = ctx.url.searchParams.get('after') ?? '0'
       if (!/^\d{1,12}$/.test(after)) throw error(400, 'invalid_cursor')
+      const wait = ctx.url.searchParams.getAll('wait')
+      if (wait.length && (wait.length !== 1 || wait[0] !== '0')) throw error(400, 'invalid_wait')
       if (call.polls >= 2) throw error(429, 'poll_limit')
-      path += '/events?after=' + after
+      path += '/events?after=' + after + (wait.length ? '&wait=0' : '')
       slot = 'polls'
     } else {
       requireMethod(req, 'DELETE')

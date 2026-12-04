@@ -21,7 +21,9 @@ class OpusInputTrack(MediaStreamTrack):
     def __init__(self):
         super().__init__()
         self.pcm = bytearray()
-        self.capacity = AUDIO_RATE * 2  # two seconds, measured in mono samples
+        # Retain short upload bursts and microphone audio from RTC negotiation.
+        # recv starts immediately. This limit never makes a real-time source wait.
+        self.capacity = AUDIO_RATE * 6
         self.started = asyncio.Event()
         self.mic_signal = asyncio.Event()
         self.source_end = None

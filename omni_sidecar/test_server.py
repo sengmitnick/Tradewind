@@ -1,7 +1,9 @@
 """Local HTTP protocol and media clock regressions. No model or credentials required."""
 import asyncio
+from contextlib import redirect_stdout
 from fractions import Fraction
 import io
+import json
 import unittest
 from unittest.mock import patch
 
@@ -115,6 +117,77 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         await self.client.delete(path, headers=auth)
         self.assertTrue(worker_call.peer.closed)
         self.assertEqual((await send(2, clip)).status, 410)
+
+    async def test_snapshot_and_default_wait(self):
+        receipt = await (await self.start()).json()
+        path = "/calls/" + receipt["id"]
+        auth = {**self.headers, "Authorization": "Bearer " + receipt["token"]}
+        call = self.app[WORKER].calls[receipt["id"]]
+        with patch.object(call.journal, "wait", wraps=call.journal.wait) as wait:
+            empty = await self.client.get(path + "/events?after=0&wait=0", headers=auth)
+            self.assertEqual(await empty.json(), {"events": [], "cursor": 0, "more": False, "closed": False})
+            await call.emit({"type": "ready"})
+            snap = await self.client.get(path + "/events?after=0&wait=0", headers=auth)
+            self.assertEqual((await snap.json())["events"], [{"id": 1, "type": "ready"}])
+            wait.assert_not_called()
+            with patch("omni_sidecar.server.POLL_SECONDS", .02):
+                poll = await self.client.get(path + "/events?after=1", headers=auth)
+            self.assertEqual((await poll.json())["cursor"], 1)
+            wait.assert_awaited_once_with(1, call)
+        for query in ("wait=", "wait=false", "wait=0&wait=1"):
+            self.assertEqual((await self.client.get(path + "/events?" + query, headers=auth)).status, 400)
+        self.assertEqual((await self.client.get(path + "/events?after=2&wait=0", headers=auth)).status, 410)
+        call.uploading = True
+        busy = await self.client.post(path + "/chunks/0", headers={**auth, "Content-Type": "video/mp4"}, data=b"media")
+        self.assertEqual(busy.status, 429)
+        self.assertEqual((await busy.json())["error"], "chunk_in_progress")
+        call.uploading = False
+
+    async def test_summary_counts_only_safe_metadata_and_is_written_once(self):
+        receipt = await (await self.start()).json()
+        path = "/calls/" + receipt["id"]
+        auth = {**self.headers, "Authorization": "Bearer " + receipt["token"], "Content-Type": "video/mp4"}
+        call = self.app[WORKER].calls[receipt["id"]]
+        self.assertEqual((await self.client.post(path + "/chunks/0", headers=auth, data=b"private-invalid")).status, 422)
+        clip = segment(True)
+        for _ in range(2):
+            self.assertEqual((await self.client.post(path + "/chunks/0", headers=auth, data=clip)).status, 200)
+        log = io.StringIO()
+        with redirect_stdout(log):
+            for event in [{"type": "speech_started"}, {"type": "response_started"},
+                          {"type": "transcript", "text": "private transcript"}, {"type": "audio", "data": "private audio"},
+                          {"type": "response_done"}, {"type": "error", "message": "private failure"}]:
+                await call.emit(event)
+            await self.client.delete(path, headers=auth)
+            await self.client.delete(path, headers=auth)
+        lines = log.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        summary = json.loads(lines[0])
+        self.assertEqual(summary, {
+            "event": "glance_call_closed", "reason": "model_error", "segments": 1, "decode_errors": 1,
+            "duration_ms": summary["duration_ms"], "model_ready": False, "speech_starts": 1,
+            "replies_started": 1, "replies_completed": 1, "downlink_audio_events": 1,
+            "audio_frames_decoded": call.media.audio.decoded, "video_frames_decoded": 0,
+            "audio_packets_sent": 0, "audio_silence_samples": 0, "audio_dropped_samples": 0,
+        })
+        self.assertGreater(summary["audio_frames_decoded"], 0)
+        self.assertGreaterEqual(summary["duration_ms"], 0)
+
+    async def test_startup_idle_and_total_deadlines(self):
+        receipt = await (await self.start()).json()
+        call = self.app[WORKER].calls[receipt["id"]]
+        auth = {**self.headers, "Authorization": "Bearer " + receipt["token"], "Content-Type": "video/mp4"}
+        chunk = "/calls/" + receipt["id"] + "/chunks/0"
+        self.assertEqual((await self.client.post(chunk, headers=auth, data=b"invalid")).status, 422)
+        self.assertIsNone(call.timeout_reason(call.started + 25))
+        self.assertIsNone(call.timeout_reason(call.started + 59.99))
+        self.assertEqual(call.timeout_reason(call.started + 60), "startup_timeout")
+        self.assertEqual((await self.client.post(chunk, headers=auth, data=segment(True))).status, 200)
+        self.assertIsNone(call.timeout_reason(call.last_chunk + 24.99))
+        self.assertEqual(call.timeout_reason(call.last_chunk + 25), "uplink_idle")
+        call.last_chunk = call.started + 299
+        self.assertIsNone(call.timeout_reason(call.started + 299.99))
+        self.assertEqual(call.timeout_reason(call.started + 300), "duration_limit")
 
     async def test_connection_error_delivers_final_event_then_closes(self):
         async def fail(peer):

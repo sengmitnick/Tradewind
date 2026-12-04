@@ -17,6 +17,7 @@ from .peer import OmniPeer
 CHUNK_LIMIT = 2 * 1024 * 1024
 MAX_CALLS = 4
 CALL_SECONDS = 300
+STARTUP_SECONDS = 60
 IDLE_SECONDS = 25
 GRANT_SECONDS = 600
 CLOSED_SECONDS = 15
@@ -102,13 +103,18 @@ class Call:
         self.started = self.last_chunk = time.monotonic()
         self.closed = False
         self.closed_at = None
+        self.decode_errors = 0
+        self.event_counts = dict.fromkeys(("ready", "speech_started", "response_started", "response_done", "audio"), 0)
 
     async def emit(self, event):
         if self.closed:
             return
         self.journal.append(event)
-        if event["type"] == "error":
-            self.begin_close()
+        kind = event["type"]
+        if kind in self.event_counts:
+            self.event_counts[kind] += 1
+        if kind == "error":
+            self.begin_close("model_error")
 
     async def start_peer(self):
         try:
@@ -131,6 +137,7 @@ class Call:
         try:
             frames, duration = await asyncio.to_thread(decode_segment, body)
         except InvalidSegment:
+            self.decode_errors += 1
             return reject("无法解码该实时 MP4 分片", 422)
         if self.closed:
             return reject("通话已结束", 410)
@@ -145,18 +152,30 @@ class Call:
             self.connection = asyncio.create_task(self.start_peer())
         return result({"nextSeq": self.seq})
 
-    def begin_close(self, reason=None):
+    def begin_close(self, cause, notice=None):
         if self.closed:
             return
         self.closed = True
         self.closed_at = time.monotonic()
-        if reason:
-            self.journal.append({"type": "error", "message": reason})
+        if notice:
+            self.journal.append({"type": "error", "message": notice})
         self.journal.changed.set()
         self.media.close()
         # A peer error is emitted by a peer-owned task. Let that callback return
         # before cancelling and joining peer tasks from a separate teardown task.
         self.cleanup = asyncio.create_task(self.release_peer())
+        # Emit aggregate counters only. Never include identifiers, event payloads or exception text.
+        audio = self.media.audio
+        summary = {
+            "event": "glance_call_closed", "reason": cause, "duration_ms": round((self.closed_at - self.started) * 1000),
+            "segments": self.seq, "decode_errors": self.decode_errors, "model_ready": bool(self.event_counts["ready"]),
+            "speech_starts": self.event_counts["speech_started"], "replies_started": self.event_counts["response_started"],
+            "replies_completed": self.event_counts["response_done"], "downlink_audio_events": self.event_counts["audio"],
+            "audio_frames_decoded": audio.decoded, "video_frames_decoded": self.media.video.decoded,
+            "audio_packets_sent": audio.sent, "audio_silence_samples": audio.silence_samples,
+            "audio_dropped_samples": audio.dropped_samples,
+        }
+        print(json.dumps(summary, separators=(",", ":")), flush=True)
 
     async def release_peer(self):
         if self.connection is not None and not self.connection.done():
@@ -165,9 +184,18 @@ class Call:
         if self.peer is not None:
             await self.peer.close()
 
-    async def close(self, reason=None):
-        self.begin_close(reason)
+    async def close(self, cause="client_hangup", notice=None):
+        self.begin_close(cause, notice)
         await asyncio.shield(self.cleanup)
+
+    def timeout_reason(self, now):
+        if now - self.started >= CALL_SECONDS:
+            return "duration_limit"
+        if self.seq == 0:
+            return "startup_timeout" if now - self.started >= STARTUP_SECONDS else None
+        if now - self.last_chunk >= IDLE_SECONDS:
+            return "uplink_idle"
+        return None
 
 
 class Worker:
@@ -240,7 +268,7 @@ class Worker:
         if request.content_type not in {"video/mp4", "application/octet-stream"}:
             return reject("需要 MP4 二进制分片", 415)
         if call.uploading:
-            return reject("已有分片正在处理", 429)
+            return reject("chunk_in_progress", 429)
         call.uploading = True
         try:
             if request.content_length and request.content_length > CHUNK_LIMIT:
@@ -262,11 +290,14 @@ class Worker:
             after = integer(request.query.get("after", "0"))
         except ValueError:
             return reject("游标无效", 400)
+        wait = request.query.getall("wait", [])
+        if wait and wait != ["0"]:
+            return reject("invalid_wait", 400)
         if call.polling >= 2:
             return reject("回复读取过于频繁", 429)
         call.polling += 1
         try:
-            page = await call.journal.wait(after, call)
+            page = call.journal.page(after) if wait else await call.journal.wait(after, call)
             return result({**page, "closed": call.closed})
         except ValueError:
             return reject("回复游标已失效", 410)
@@ -288,8 +319,8 @@ class Worker:
                 if call.closed:
                     if now - call.closed_at >= CLOSED_SECONDS:
                         self.calls.pop(call.id, None)
-                elif now - call.started >= CALL_SECONDS or now - call.last_chunk >= IDLE_SECONDS:
-                    await call.close("通话超时，请重新发起")
+                elif (cause := call.timeout_reason(now)) is not None:
+                    await call.close(cause, "通话超时，请重新发起")
             self.grants = {key: val for key, val in self.grants.items() if val[0] > now}
 
 
@@ -310,7 +341,7 @@ def create_app(secret, peer_factory=OmniPeer):
         yield
         sweep.cancel()
         await asyncio.gather(sweep, return_exceptions=True)
-        await asyncio.gather(*(call.close() for call in worker.calls.values()))
+        await asyncio.gather(*(call.close("worker_shutdown") for call in worker.calls.values()))
 
     app = web.Application(middlewares=[internal], client_max_size=CHUNK_LIMIT + 1)
     app[WORKER] = worker

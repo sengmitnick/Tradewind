@@ -122,6 +122,14 @@ test('anonymous calls behind one proxy have independent quotas and scoped media 
   const events = await route(root + '/events?after=10', { method: 'GET', token: a.token })
   assert.equal(events.status, 200)
   assert.equal(received.at(-1).search, '?after=10')
+  const snapshot = await route(root + '/events?after=0&wait=0', { method: 'GET', token: a.token })
+  assert.equal(snapshot.status, 200)
+  assert.equal(received.at(-1).search, '?after=0&wait=0')
+  for (const query of ['wait=', 'wait=2', 'wait=0&wait=0']) {
+    const invalid = await route(root + '/events?' + query, { method: 'GET', token: a.token })
+    assert.equal(invalid.status, 400)
+    assert.equal((await invalid.json()).error, 'invalid_wait')
+  }
   assert.equal((await route(root + '/events?after=-1', { method: 'GET', token: a.token })).status, 400)
   assert.equal((await route(root, { method: 'DELETE', token: a.token })).status, 204)
   assert.equal((await route(root, { method: 'DELETE', token: a.token })).status, 204)
