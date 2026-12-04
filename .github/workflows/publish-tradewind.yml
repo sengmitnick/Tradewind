@@ -121,7 +121,7 @@ jobs:
             -e GLANCE_RELAY_ENABLED=true -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE:latest"
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
-          docker exec tradewind-smoke /opt/glance-venv/bin/python -m unittest omni_sidecar.test_server
+          docker exec tradewind-smoke /opt/glance-venv/bin/python -m unittest discover -s omni_sidecar -t .
           curl -fsS -X POST http://127.0.0.1:4387/v1/glance/pair | jq -e '(.userCode | test("^[0-9]{6}$")) and (.deviceCode | length > 20)'
           curl -fsS http://127.0.0.1:4387/api/console | jq -e '.pluginReady and (.maxApps == null) and (.usage.limit == null)'
           curl -fsS http://127.0.0.1:4387/brand/tradewind-push.svg > /dev/null

@@ -23,6 +23,7 @@ class OpusInputTrack(MediaStreamTrack):
         self.pcm = bytearray()
         self.capacity = AUDIO_RATE * 2  # two seconds, measured in mono samples
         self.started = asyncio.Event()
+        self.mic_signal = asyncio.Event()
         self.source_end = None
         self.underflow_since_push = 0
         self.silence_samples = self.dropped_samples = 0
@@ -62,6 +63,8 @@ class OpusInputTrack(MediaStreamTrack):
         out = av.AudioFrame(format="s16", layout="mono", samples=OPUS_SAMPLES)
         out.planes[0].update(self.pcm[:2 * count] + bytes(2 * missing))
         del self.pcm[:2 * count]
+        if not self.mic_signal.is_set() and count and any(memoryview(out.planes[0])[:2 * count]):
+            self.mic_signal.set()
         self.silence_samples += missing
         self.underflow_since_push += missing
         out.sample_rate, out.pts, out.time_base = AUDIO_RATE, self.next_pts, AUDIO_TIME_BASE
@@ -95,6 +98,11 @@ class VideoTrack(MediaStreamTrack):
         if self.queue.full():
             self.queue.get_nowait()
         self.queue.put_nowait(frame)
+
+    def keep_recent(self):
+        # Resume with a short glimpse from just before the wearer began speaking.
+        while self.queue.qsize() > 3:
+            self.queue.get_nowait()
 
     async def recv(self):
         if self.readyState != "live":

@@ -48,6 +48,9 @@ class OmniPeer:
         self.send_event = send_event
         self.pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.control = None
+        self.video_sender = None
+        self.sending_video = False
+        self.initial_audio = True
         self.ready = asyncio.Event()
         self.error = None
         self.started = self.closed = self.update_sent = self.responding = False
@@ -112,6 +115,22 @@ class OmniPeer:
         except Exception:
             self._fail("模型语音轨道解码失败")
 
+    def _video(self, enable):
+        if not self.started or self.closed or self.video_sender is None or self.sending_video == enable:
+            return
+        if enable:
+            self.video_track.keep_recent()
+        self.video_sender.replaceTrack(self.video_track if enable else None)
+        self.sending_video = enable
+
+    async def _start_video_after_audio(self):
+        # Empty Opus comfort-noise packets do not open Bailian's audio input buffer.
+        # The first real microphone samples need a small transport lead over video.
+        await self.audio_track.mic_signal.wait()
+        await asyncio.sleep(.25)
+        if self.initial_audio:
+            self._video(True)
+
     def _configure_if_ready(self):
         if (self.closed or self.error or self.update_sent or not self.control or
                 self.control.readyState != "open" or self.pc.connectionState != "connected"):
@@ -157,11 +176,25 @@ class OmniPeer:
                 if not isinstance(details, dict):
                     details = {}
                 code = str(details.get("code") or event.get("code") or details.get("type") or "unknown")
+                message = str(details.get("message") or event.get("message") or "").strip().lower()
+                if code == "invalid_request_error" and message == "error append image before append audio.":
+                    # A camera packet can still be in flight at a VAD boundary. The
+                    # provider rejects that image; the same session accepts later speech.
+                    self.initial_audio = False
+                    self._video(False)
+                    return
                 label = re.sub(r"[^A-Za-z0-9_.-]", "", code)[:80]
                 self._fail("百炼实时会话错误 " + label)
             elif kind == "input_audio_buffer.speech_started":
+                self.initial_audio = False
+                self._video(True)
                 self._emit({"type": "speech_started"})
+            elif kind == "input_audio_buffer.speech_stopped":
+                self.initial_audio = False
+                self._video(False)
             elif kind == "response.created":
+                self.initial_audio = False
+                self._video(False)
                 self.turn += 1
                 self.text = ""
                 self.responding = True
@@ -211,8 +244,9 @@ class OmniPeer:
         if self.error or self.closed:
             raise RuntimeError(self.error or "通话已结束")
         audio.sender.replaceTrack(self.audio_track)
-        video.sender.replaceTrack(self.video_track)
+        self.video_sender = video.sender
         self.started = True
+        self._task(self._start_video_after_audio())
         self._emit({"type": "ready"})
         self._task(self._drain())
 
