@@ -10,6 +10,7 @@ import { credentialVault, rokidProvider } from './provider.mjs'
 import { demoProvider, handleDemo } from './demo.mjs'
 import { listAdminQueue, listAdminUsage, enqueueAdminDebug } from './admin-queue.mjs'
 import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
+import { createGlanceRelay } from './glance-relay.mjs'
 
 const root = dirname(fileURLToPath(import.meta.url))
 
@@ -28,10 +29,14 @@ export function readConfig(env = process.env, demo = false) {
   if (base.origin !== origin || (!demo && base.protocol !== 'https:')) throw Error('PUBLIC_ORIGIN must be an HTTPS origin without a path')
   const key = demo ? randomBytes(32) : Buffer.from(env.CREDENTIAL_KEY, 'base64')
   if (key.length !== 32) throw Error('CREDENTIAL_KEY must decode to 32 bytes')
+  const glanceSecret = env.GLANCE_RELAY_ENABLED === 'true' ? env.OMNI_INTERNAL_SECRET || '' : ''
+  if (env.GLANCE_RELAY_ENABLED === 'true' && !/^[\x21-\x7e]{24,256}$/.test(glanceSecret)) {
+    throw Error('Set OMNI_INTERNAL_SECRET to 24–256 printable non-space ASCII characters for the Glance relay')
+  }
   return {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
-    databaseUrl, plugin: !demo, adminToken: env.ADMIN_TOKEN?.trim() || '',
+    databaseUrl, plugin: !demo, adminToken: env.ADMIN_TOKEN?.trim() || '', glanceSecret,
   }
 }
 
@@ -137,6 +142,7 @@ async function handleAdmin(ctx) {
   if (!await hasAdminAccess(ctx)) throw httpError(401, 'admin_unauthorized')
   if ((req.headers.origin !== undefined || (!req.headers.authorization && req.method !== 'GET')) &&
       req.headers.origin !== config.origin) throw httpError(403, 'forbidden_origin')
+  if (url.pathname === '/api/admin/glance/pair' && ctx.glance) return ctx.glance.approve(ctx)
   if (url.pathname === '/api/admin/usage') {
     if (req.method !== 'GET') throw httpError(405, 'method_not_allowed')
     return ctx.json(200, await listAdminUsage(ctx))
@@ -190,7 +196,8 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
     throw error
   }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
-  const shared = { db, config, provider, fetchImpl, ...vault,
+  const glance = config.glanceSecret ? createGlanceRelay(config.glanceSecret, { fetchImpl }) : null
+  const shared = { db, config, provider, fetchImpl, glance, ...vault,
     usage: owner => usage(db, owner), deliveries: owner => deliveries(db, owner) }
 
   const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, async (req, res) => {
@@ -214,6 +221,11 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         }
       }
       const ctx = { ...shared, req, res, url, json, body: () => readJSON(req) }
+      if (url.pathname.startsWith('/v1/glance/')) {
+        if (!glance) throw httpError(404, 'not_found')
+        await glance.handle(ctx)
+        return
+      }
       if (req.method === 'GET' && url.pathname === '/healthz') {
         try { await db.query('SELECT 1') }
         catch { return json(503, { ok: false }) }
@@ -248,7 +260,10 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
       }
       const file = files.get(url.pathname)
       if (file && req.method === 'GET' && (config.demo || !url.pathname.startsWith('/demo'))) {
-        const asset = readFileSync(resolve(root, file[0]))
+        let asset = readFileSync(resolve(root, file[0]))
+        if (glance && file[0] === 'public/admin.html') {
+          asset = asset.toString('utf8').replace('id="glance-pair" hidden', 'id="glance-pair"')
+        }
         res.writeHead(200, { 'Content-Type': file[1].startsWith('image/') ? file[1] : file[1] + '; charset=utf-8' })
         res.end(asset)
       } else json(404, { error: 'not_found' })

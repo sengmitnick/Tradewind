@@ -41,6 +41,20 @@ SJ 比赛期间完全免费。开发者通过灵珠插件即可使用，应用�
 3. 在 **Domains** 添加正式域名，容器端口填 `4387`，路径填 `/`，启用 HTTPS。`PUBLIC_ORIGIN` 填该 HTTPS 地址，省略末尾斜杠。
 4. 部署后访问 `/healthz`，服务能查询 PostgreSQL 时返回 `{"ok":true}`。后续发布成功后，重新部署即可拉取新的 `latest` 镜像。
 
+### 眼前一拍实时视频通话
+
+在同一个 Dokploy Application 的 Environment 中添加以下变量，然后重新部署。沿用信风推送的 HTTPS 域名、4387 端口和原有数据库配置。
+
+```dotenv
+GLANCE_RELAY_ENABLED=true
+OMNI_HOST=<百炼业务空间前缀>.cn-beijing.maas.aliyuncs.com
+DASHSCOPE_API_KEY=<该业务空间的 API Key>
+```
+
+眼镜选择「AI 视频通话」后，在信风推送运营后台的「眼镜通话配对」中输入眼镜显示的六位码。配对码有效期为 5 分钟，批准后眼镜可在 12 小时内发起通话。每台已配对设备每小时最多发起 5 次，单次最长 5 分钟。容器重新启动后需重新配对。
+
+眼镜通过 AIUI 的 HTTPS 网络接口向 `/v1/glance` 上传 MediaRecorder 连续生成的 MP4 分片，同时拉取回复。容器中的媒体进程将 H.264 和 AAC 解码，通过 WebRTC 向百炼 `qwen3.8-omni-flash-realtime` 发送音视频轨，再将语音和字幕发回眼镜。服务器须能访问百炼业务空间的 HTTPS 接口，并与模型返回的 ICE 候选地址建立媒体连接。媒体与短期会话保存在内存中。部署使用单副本，仅公开原有 Web 端口；模型密钥通过服务端环境注入。
+
 ### 本地开发和测试
 
 使用 Node.js 24+ 和 PostgreSQL。本地演示使用独立数据库、模拟账号和模拟投递。测试在单独的测试库内创建和清理临时 schema。

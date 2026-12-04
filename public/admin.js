@@ -17,6 +17,9 @@ const messages = {
   idempotency_conflict: '本次操作与已有请求冲突，请查看调试记录。',
   invalid_cursor: '此页已失效，请刷新队列。',
   invalid_month: '请选择有效的统计月份。',
+  invalid_pair_code: '请输入眼镜上显示的 6 位数字。',
+  pair_expired: '配对码无效或已过期，请核对眼镜上的配对码。',
+  pair_limit: '当前配对请求过多，请稍后重试。',
 }
 
 let view = 'pending'
@@ -241,6 +244,23 @@ byId('send').addEventListener('click', async () => {
     }
   } finally {
     if (draft === action) sending = false
+  }
+})
+
+byId('glance-form').addEventListener('submit', async event => {
+  event.preventDefault()
+  const code = byId('glance-code').value
+  byId('glance-approve').disabled = true
+  showMessage('glance-result', '正在批准配对…')
+  try {
+    await request('/api/admin/glance/pair', { code })
+    byId('glance-code').value = ''
+    showMessage('glance-result', '已批准配对，眼镜将继续接通。')
+  } catch (error) {
+    if (error.status === 401) return location.replace('/admin/login')
+    showMessage('glance-result', error.message || '提交失败，请重试。', true)
+  } finally {
+    byId('glance-approve').disabled = false
   }
 })
 

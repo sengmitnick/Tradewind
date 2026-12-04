@@ -10,6 +10,7 @@ on:
       - plugins/lingzhu/**
       - public/**
       - sdk/**
+      - omni_sidecar/**
       - package.json
       - package-lock.json
       - Dockerfile
@@ -117,9 +118,11 @@ jobs:
           docker image inspect --format '{{json .RepoDigests}}' "$IMAGE:latest" | jq -e --arg ref "$IMAGE@$DIGEST" 'index($ref) != null'
           docker run -d --name tradewind-smoke --network host -e LISTEN_HOST=127.0.0.1 -e DATABASE_URL \
             -e PUBLIC_ORIGIN=https://notify.example.invalid -e ADMIN_TOKEN=ci-smoke-only \
-            -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE:latest"
+            -e GLANCE_RELAY_ENABLED=true -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE:latest"
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
+          docker exec tradewind-smoke /opt/glance-venv/bin/python -m unittest omni_sidecar.test_server
+          curl -fsS -X POST http://127.0.0.1:4387/v1/glance/pair | jq -e '(.userCode | test("^[0-9]{6}$")) and (.deviceCode | length > 20)'
           curl -fsS http://127.0.0.1:4387/api/console | jq -e '.pluginReady and (.maxApps == null) and (.usage.limit == null)'
           curl -fsS http://127.0.0.1:4387/brand/tradewind-push.svg > /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4387/admin)" = 404
