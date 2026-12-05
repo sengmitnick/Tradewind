@@ -18,7 +18,7 @@ export async function readBytes(req, limit) {
 }
 
 // Read bounded ISO BMFF headers. The camera must produce a self-contained
-// H.264 file with a video track and a usable movie timeline.
+// MP4 file with a video track and a usable movie timeline.
 function boxes(data, begin, end) {
   const result = []
   for (let pos = begin; pos + 8 <= end;) {
@@ -51,7 +51,7 @@ function movieDuration(bytes) {
     const info = children(media.find(b => b.type === 'minf'))
     const table = children(info.find(b => b.type === 'stbl'))
     const description = table.find(b => b.type === 'stsd')
-    return description && boxes(bytes, description.begin + 8, description.end).some(b => ['avc1', 'avc3'].includes(b.type))
+    return description && boxes(bytes, description.begin + 8, description.end).some(b => ['avc1', 'avc3', 'vp09'].includes(b.type))
   })
   return video ? 1000 * duration / bytes.readUInt32BE(time) : 0
 }

@@ -10,8 +10,8 @@ const workerEnv = {
   GLANCE_CONTROL_ORIGIN: 'http://127.0.0.1:' + (env.PORT || '4387'),
   DASHSCOPE_API_KEY: env.DASHSCOPE_API_KEY || '',
 }
-delete env.DASHSCOPE_API_KEY
-delete env.OMNI_HOST
+// The Node camera-call handler submits each complete MP4 to the workspace model.
+// The legacy realtime media worker also needs these two provider settings.
 env.OMNI_INTERNAL_SECRET = internalSecret
 
 let worker
