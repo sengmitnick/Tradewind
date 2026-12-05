@@ -11,6 +11,8 @@ import { demoProvider, handleDemo } from './demo.mjs'
 import { listAdminQueue, listAdminUsage, enqueueAdminDebug } from './admin-queue.mjs'
 import { initLingzhu, handleLingzhu } from './lingzhu.mjs'
 import { createGlanceRelay } from './glance-relay.mjs'
+import { readVoiceConfig } from './agora-voice.mjs'
+import { createVoiceSessions } from './voice-sessions.mjs'
 
 const root = dirname(fileURLToPath(import.meta.url))
 
@@ -37,6 +39,7 @@ export function readConfig(env = process.env, demo = false) {
     demo, origin, key, port, host: demo ? '127.0.0.1' : env.LISTEN_HOST || '127.0.0.1',
     wechatId: demo ? '' : env.WECHAT_APP_ID, wechatSecret: demo ? '' : env.WECHAT_APP_SECRET,
     databaseUrl, plugin: !demo, adminToken: env.ADMIN_TOKEN?.trim() || '', glanceSecret,
+    voice: readVoiceConfig(env),
   }
 }
 
@@ -196,6 +199,7 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
   }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
   const glance = config.glanceSecret ? createGlanceRelay(config.glanceSecret, { fetchImpl }) : null
+  const voice = createVoiceSessions(config.voice, { fetchImpl })
   const shared = { db, config, provider, fetchImpl, ...vault,
     usage: owner => usage(db, owner), deliveries: owner => deliveries(db, owner) }
 
@@ -220,6 +224,10 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         }
       }
       const ctx = { ...shared, req, res, url, json, body: () => readJSON(req) }
+      if (url.pathname.startsWith('/v1/glance/voice/')) {
+        await voice.handle(ctx)
+        return
+      }
       if (url.pathname.startsWith('/v1/glance/')) {
         if (!glance) throw httpError(404, 'not_found')
         await glance.handle(ctx)
@@ -278,7 +286,9 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
   timer?.unref?.()
   return { server, tick: () => tick(shared), async stop() {
     clearInterval(timer)
+    const voiceStopped = voice.shutdown()
     if (server.listening) await new Promise(resolve => server.close(resolve))
+    await voiceStopped
     await pending
     await db.end()
   } }

@@ -1,0 +1,148 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createVoiceAgentFactory, whipCredential } from './agora-voice.mjs'
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const sessionsPath = '/v1/glance/voice/sessions'
+const actionPath = /^\/v1\/glance\/voice\/sessions\/([a-f0-9-]{36})\/(start|stop|renew|token)$/
+const hour = 3_600_000
+const leaseMs = 90_000
+const maxDurationMs = 300_000
+const fail = (status, code) => Object.assign(new Error(code), { status, code })
+const hash = input => createHash('sha256').update(input).digest()
+
+export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.now,
+  createAgent = config && createVoiceAgentFactory(config, fetchImpl) } = {}) {
+  const records = new Map()
+  let shuttingDown = false
+
+  function lease(record) {
+    return { expiresAt: record.expiry, renewAfterMs: Math.max(1, Math.floor((record.expiry - clock()) / 3)) }
+  }
+
+  function close(record) {
+    record.closing = true
+    if (record.stopped) return Promise.resolve()
+    if (!record.stopWork) {
+      record.stopWork = (async () => {
+        try { await record.startWork } catch {}
+        await record.agent?.stop()
+        record.stopped = true
+      })().finally(() => { record.stopWork = null })
+    }
+    return record.stopWork
+  }
+
+  async function sweep() {
+    const jobs = []
+    for (const [id, record] of records) {
+      if (record.stopped && record.created + hour <= clock()) records.delete(id)
+      else if (!record.stopped && (record.closing || record.expiry <= clock())) jobs.push(close(record))
+    }
+    await Promise.allSettled(jobs)
+  }
+
+  function requireOpen(record) {
+    if (record.closing || record.expiry <= clock()) {
+      void close(record).catch(() => {})
+      throw fail(410, 'voice_session_ended')
+    }
+  }
+
+  function reserve(req) {
+    if (shuttingDown) throw fail(503, 'voice_stopping')
+    const install = req.headers['x-glance-install']
+    const key = req.headers['idempotency-key']
+    if (!uuid.test(install || '')) throw fail(400, 'invalid_install_id')
+    if (!uuid.test(key || '')) throw fail(400, 'random_idempotency_key_required')
+    const now = clock()
+    const owner = hash(install.toLowerCase()).toString('hex')
+    const grant = hash(owner + '/' + key.toLowerCase()).toString('hex')
+    let own = 0, total = 0, active = 0, ownerActive = false
+    for (const record of records.values()) {
+      if (record.created + hour > now) {
+        if (record.grant === grant) { requireOpen(record); return { record, status: 200 } }
+        total++
+        if (record.owner === owner) own++
+      }
+      if (!record.stopped) {
+        active++
+        if (record.owner === owner) ownerActive = true
+      }
+    }
+    if (active >= 4 || ownerActive) throw fail(429, 'voice_busy')
+    if (own >= 5 || total >= 30) throw fail(429, 'voice_quota_exceeded')
+    const id = randomUUID()
+    const record = { id, owner, grant, channel: 'glance-' + id, uid: 'aiui-' + id,
+      capability: randomBytes(32).toString('base64url'), created: now, deadline: now + maxDurationMs,
+      expiry: now + leaseMs, closing: false, stopped: false }
+    records.set(id, record)
+    return { record, status: 201 }
+  }
+
+  function authorize(req, id) {
+    const credential = /^Bearer ([a-zA-Z0-9_-]{43})$/i.exec(req.headers.authorization || '')
+    if (!credential) throw fail(401, 'invalid_token')
+    const record = records.get(id)
+    if (!record || !timingSafeEqual(Buffer.from(record.capability), Buffer.from(credential[1]))) throw fail(404, 'voice_session_not_found')
+    return record
+  }
+
+  // Keep short-lived WHIP credentials inside the hard session deadline.
+  function whip(record) {
+    return whipCredential(config, record.channel, Math.min(clock() + leaseMs, record.deadline))
+  }
+
+  async function handle({ req, res, url, json, body }) {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key, X-Glance-Install' })
+      return res.end()
+    }
+    const create = url.pathname === sessionsPath
+    const route = actionPath.exec(url.pathname)
+    if (!create && !route) throw fail(404, 'not_found')
+    if (req.method !== 'POST') throw fail(405, 'method_not_allowed')
+    if (!config) throw fail(503, 'voice_not_configured')
+    if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
+      const data = await body()
+      if (!data || typeof data !== 'object' || Array.isArray(data) ||
+          Object.keys(data).some(k => k !== 'tools' || !create) ||
+          ('tools' in data && (!Array.isArray(data.tools) || data.tools.length))) throw fail(400, 'invalid_voice_request')
+    }
+    if (create) {
+      const { record, status } = reserve(req)
+      return json(status, { id: record.id, token: record.capability, lease: lease(record),
+        whip: { baseURL: config.whip, channel: record.channel, uid: record.uid, ...whip(record) } })
+    }
+    const [, id, action] = route
+    const record = authorize(req, id)
+    if (action === 'stop') {
+      try { await close(record) } catch { throw fail(502, 'voice_stop_pending') }
+      return json(200, { stopped: true })
+    }
+    requireOpen(record)
+    if (action === 'renew') {
+      record.expiry = Math.min(clock() + leaseMs, record.deadline)
+      return json(200, { lease: lease(record) })
+    }
+    if (action === 'token') return json(200, whip(record))
+    if (!record.startWork) {
+      record.startWork = Promise.resolve().then(() => {
+        requireOpen(record)
+        record.agent = createAgent(record)
+        return record.agent.start()
+      })
+    }
+    try { await record.startWork }
+    catch { void close(record).catch(() => {}); throw fail(502, 'voice_start_failed') }
+    requireOpen(record)
+    return json(200, { agent: 'running' })
+  }
+
+  const timer = config && setInterval(() => { void sweep() }, 5000).unref()
+  return { handle, sweep, async shutdown() {
+    shuttingDown = true
+    clearInterval(timer)
+    await Promise.allSettled([...records.values()].filter(r => !r.stopped).map(close))
+  } }
+}
