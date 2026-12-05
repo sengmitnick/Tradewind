@@ -182,6 +182,9 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(call.timeout_reason(call.started + 25))
         self.assertIsNone(call.timeout_reason(call.started + 59.99))
         self.assertEqual(call.timeout_reason(call.started + 60), "startup_timeout")
+        # Subtracting this fractional start from its deadline rounds below 60.
+        with patch.object(call, "started", 37.1):
+            self.assertEqual(call.timeout_reason(call.started + 60), "startup_timeout")
         self.assertEqual((await self.client.post(chunk, headers=auth, data=segment(True))).status, 200)
         self.assertIsNone(call.timeout_reason(call.last_chunk + 24.99))
         self.assertEqual(call.timeout_reason(call.last_chunk + 25), "uplink_idle")

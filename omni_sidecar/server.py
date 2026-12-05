@@ -199,11 +199,11 @@ class Call:
         await asyncio.shield(self.cleanup)
 
     def timeout_reason(self, now):
-        if now - self.started >= CALL_SECONDS:
+        if now >= self.started + CALL_SECONDS:
             return "duration_limit"
         if self.seq == 0:
-            return "startup_timeout" if now - self.started >= STARTUP_SECONDS else None
-        if now - self.last_chunk >= IDLE_SECONDS:
+            return "startup_timeout" if now >= self.started + STARTUP_SECONDS else None
+        if now >= self.last_chunk + IDLE_SECONDS:
             return "uplink_idle"
         return None
 
