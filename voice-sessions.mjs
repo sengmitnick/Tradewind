@@ -1,9 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { acceptClip, answerVisionTurn, pollDemand } from './vision-clips.mjs'
 import { createVoiceAgentFactory, whipCredential } from './agora-voice.mjs'
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const sessionsPath = '/v1/glance/voice/sessions'
-const actionPath = /^\/v1\/glance\/voice\/sessions\/([a-f0-9-]{36})\/(start|stop|renew|token)$/
+const actionPath = /^\/v1\/glance\/voice\/sessions\/([a-f0-9-]{36})\/(start|stop|renew|token|demand|clips)$/
 const hour = 3_600_000
 const leaseMs = 90_000
 const maxDurationMs = 300_000
@@ -21,6 +22,8 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
 
   function close(record) {
     record.closing = true
+    record.wake?.()
+    record.ended?.abort()
     if (record.stopped) return Promise.resolve()
     if (!record.stopWork) {
       record.stopWork = (async () => {
@@ -75,15 +78,20 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
     const record = { id, mode, owner, grant, channel: 'glance-' + id, uid: 'aiui-' + id,
       capability: randomBytes(32).toString('base64url'), created: now, deadline: now + maxDurationMs,
       expiry: now + leaseMs, closing: false, stopped: false }
+    if (mode === 'camera') {
+      record.modelToken = randomBytes(32).toString('base64url')
+      record.ended = new AbortController()
+    }
     records.set(id, record)
     return { record, status: 201 }
   }
 
-  function authorize(req, id) {
+  function authorize(req, id, model = false) {
     const credential = /^Bearer ([a-zA-Z0-9_-]{43})$/i.exec(req.headers.authorization || '')
     if (!credential) throw fail(401, 'invalid_token')
     const record = records.get(id)
-    if (!record || !timingSafeEqual(Buffer.from(record.capability), Buffer.from(credential[1]))) throw fail(404, 'voice_session_not_found')
+    const expected = model ? record?.modelToken : record?.capability
+    if (!expected || !timingSafeEqual(Buffer.from(expected), Buffer.from(credential[1]))) throw fail(404, 'voice_session_not_found')
     return record
   }
 
@@ -93,7 +101,7 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
   }
 
   function receipt(record) {
-    return { id: record.id, token: record.capability, lease: lease(record),
+    return { id: record.id, token: record.capability, ...(record.mode === 'camera' ? { vision: true, videoInput: 'mp4' } : {}), lease: lease(record),
       whip: { baseURL: config.whip, channel: record.channel, uid: record.uid, ...whip(record) } }
   }
 
@@ -120,22 +128,37 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
   async function handle({ req, res, url, json, body }) {
     res.setHeader('Access-Control-Allow-Origin', '*')
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key, X-Glance-Install' })
+      res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key, X-Glance-Install, X-Vision-Request, X-Clip-Age-Ms, X-Clip-Duration-Ms' })
       return res.end()
+    }
+    const callback = /^\/v1\/glance\/voice\/sessions\/([a-f0-9-]{36})\/llm\/chat\/completions$/.exec(url.pathname)
+    if (callback && req.method === 'POST') {
+      const record = authorize(req, callback[1], true)
+      requireOpen(record)
+      return answerVisionTurn({ req, res, record, config, fetchImpl, clock })
     }
     const create = url.pathname === sessionsPath
     const route = actionPath.exec(url.pathname)
     if (!create && !route) throw fail(404, 'not_found')
     if (req.method !== 'POST') throw fail(405, 'method_not_allowed')
     if (!config) throw fail(503, 'voice_not_configured')
+    if (route && ['demand', 'clips'].includes(route[2])) {
+      const record = authorize(req, route[1])
+      requireOpen(record)
+      if (record.mode !== 'camera') throw fail(409, 'vision_not_enabled')
+      return route[2] === 'demand' ? pollDemand(record, res, json, clock) : acceptClip(record, req, json, clock)
+    }
+    let vision = false
     if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
       const data = await body()
       if (!data || typeof data !== 'object' || Array.isArray(data) ||
-          Object.keys(data).some(k => k !== 'tools' || !create) ||
+          Object.keys(data).some(k => !create || !['tools', 'vision'].includes(k)) ||
+          ('vision' in data && typeof data.vision !== 'boolean') ||
           ('tools' in data && (!Array.isArray(data.tools) || data.tools.length))) throw fail(400, 'invalid_voice_request')
+      vision = data.vision === true
     }
     if (create) {
-      const { record, status } = reserve(req, 'voice')
+      const { record, status } = reserve(req, vision && config.vision ? 'camera' : 'voice')
       return json(status, receipt(record))
     }
     const [, id, action] = route

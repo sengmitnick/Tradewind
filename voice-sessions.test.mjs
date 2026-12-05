@@ -181,3 +181,62 @@ test('ambiguous cloud join is reconciled only in the allocated channel', async t
   await agent.stop()
   assert.deepEqual(calls, ['join', 'agents', 'leave', 'agents', 'leave'])
 })
+
+test('only a spoken turn can request a recent MP4 and its model credential is isolated', async t => {
+  const { readFile } = await import('node:fs/promises')
+  const mp4 = await readFile(new URL('./test-support/vision-order.mp4', import.meta.url))
+  const { databaseUrl } = await createTestDatabase(t)
+  let join, completion
+  const settings = readConfig({ ...env, DATABASE_URL: databaseUrl, PUBLIC_ORIGIN: 'https://voice.test',
+    OMNI_HOST: 'ws-test.cn-beijing.maas.aliyuncs.com', DASHSCOPE_API_KEY: 'test-key',
+    CREDENTIAL_KEY: randomBytes(32).toString('base64') })
+  const service = await createService(settings, { worker: false, fetchImpl: async (url, init) => {
+    if (String(url).endsWith('/join')) {
+      join = JSON.parse(init.body)
+      return Response.json({ agent_id: 'visual-agent' })
+    }
+    if (String(url) === settings.voice.vision.endpoint) {
+      completion = JSON.parse(init.body)
+      assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer test-key')
+      return new Response('data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    return Response.json({})
+  } })
+  await new Promise(resolve => service.server.listen(0, '127.0.0.1', resolve))
+  t.after(() => service.stop())
+  const base = 'http://127.0.0.1:' + service.server.address().port
+  function post(path, headers, body) { return fetch(base + path, { method: 'POST', headers, body }) }
+  const { id, token, vision, videoInput } = await (await post(route, { ...ids(), 'Content-Type': 'application/json' },
+    JSON.stringify({ tools: [], vision: true }))).json()
+  assert.deepEqual([vision, videoInput], [true, 'mp4'])
+  const session = route + '/' + id
+  assert.equal((await post(session + '/start', auth(token))).status, 200)
+  const llm = join.properties.llm
+  assert.notEqual(llm.api_key, token)
+  const modelPath = new URL(llm.url).pathname
+  assert.equal((await post(modelPath, auth(token))).status, 404)
+  assert.equal((await post(session + '/demand', auth(llm.api_key))).status, 404)
+  const ask = () => post(modelPath, { ...auth(llm.api_key), 'content-type': 'application/json' }, JSON.stringify({
+    stream: true, messages: [{ role: 'user', content: '看到了什么变化？' }],
+  }))
+  await (await ask()).text()
+  assert.equal(typeof completion.messages.at(-1).content, 'string')
+  assert.match(completion.messages[0].content, /没有收到眼镜录像/)
+  const waiting = post(session + '/demand', auth(token))
+  const speaking = ask()
+  const { requestId } = await (await waiting).json()
+  assert.ok(requestId)
+  const headers = { ...auth(token), 'content-type': 'video/mp4', 'x-vision-request': requestId,
+    'x-clip-duration-ms': '4200', 'x-clip-age-ms': '200' }
+  assert.equal((await post(session + '/clips', { ...headers, 'x-vision-request': randomUUID() }, mp4)).status, 410)
+  assert.equal((await post(session + '/clips', headers, 'short')).status, 422)
+  assert.equal((await post(session + '/clips', headers, mp4)).status, 200)
+  assert.equal((await (await speaking).text()).trim(), 'data: [DONE]')
+  const media = completion.messages.at(-1).content[1]
+  assert.equal(media.type, 'video_url')
+  assert.deepEqual(Buffer.from(media.video_url.url.split(',')[1], 'base64'), mp4)
+  assert.equal((await post(session + '/clips', headers, mp4)).status, 200)
+  const longPoll = post(session + '/demand', auth(token))
+  assert.equal((await post(session + '/stop', auth(token))).status, 200)
+  assert.equal((await longPoll).status, 410)
+})
