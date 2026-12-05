@@ -69,7 +69,7 @@ async function readChunk(req) {
   return data
 }
 
-export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now } = {}) {
+export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now, voice } = {}) {
   const tickets = new Map()
   const calls = new Map()
   const sign = (scope, value) => createHmac('sha256', secret).update(scope + '/' + value).digest('hex')
@@ -138,13 +138,13 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     }
   }
 
-  async function createCall(ctx) {
+  async function createCall(ctx, video) {
     const key = ctx.req.headers['idempotency-key']
     if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(key)) throw error(400, 'invalid_idempotency_key')
     if ((ctx.req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') throw error(415, 'json_required')
     const mime = mimeType(parseJson(await readInput(ctx.req, 4096))?.mimeType)
     const owner = callOwner(ctx.req, key)
-    const grant = sign('grant', owner + '/' + key)
+    const grant = sign(video ? 'video-grant' : 'grant', owner + '/' + key)
     const now = clock()
     sweep(now)
     const existing = tickets.get(grant)
@@ -158,22 +158,39 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     // Reserve before the asynchronous sidecar request. Ambiguous timeouts can be retried
     // with the same key without opening another slot or charging the quota twice.
     const ticket = existing || { at: now, owner }
-    tickets.set(grant, ticket)
     if (!ticket.pending) {
+      const admission = { mimeType: mime }
+      if (video) {
+        const agora = voice.reserveVideo(ctx.req)
+        Object.assign(admission, { provider: 'shengwang', agora })
+      }
+      tickets.set(grant, ticket)
       ticket.pending = forward('/calls', 'POST', {
         'Content-Type': 'application/json', 'X-Omni-Owner': owner, 'X-Omni-Grant': grant,
-      }, JSON.stringify({ mimeType: mime })).then(result => {
+      }, JSON.stringify(admission)).then(async result => {
         if (result.status === 200 || result.status === 201) {
-          const { id, token, expiresIn } = result.data || {}
+          const { id, token, expiresIn, nextSeq } = result.data || {}
           if (!/^[A-Za-z0-9_-]{16,96}$/.test(id || '') || !/^[A-Za-z0-9_-]{32,128}$/.test(token || '') ||
               !Number.isInteger(expiresIn) || expiresIn < 0 || expiresIn > 300) throw error(502, 'invalid_call_receipt')
+          if (video && (result.data.provider !== 'shengwang' || !Number.isSafeInteger(nextSeq) || nextSeq < 0)) {
+            if (!ticket.call) {
+              await forward('/calls/' + id, 'DELETE', { Authorization: 'Bearer ' + token }).catch(() => {})
+              voice.cancelVideo(admission.agora.id)
+              tickets.delete(grant)
+            }
+            throw error(502, 'invalid_call_receipt')
+          }
           if (!ticket.call) {
-            ticket.call = { hashedToken: digest(token), until: expires(clock(), expiresIn + 15), uploads: 0, polls: 0 }
+            ticket.call = { video, controlId: admission.agora?.id, hashedToken: digest(token),
+              until: expires(clock(), expiresIn + 15), uploads: 0, polls: 0 }
             calls.set(id, ticket.call)
           }
-        } else if (!ticket.call) {
+          if (video) return { status: result.status, data: { id, token, expiresIn, nextSeq } }
+        } else if (!ticket.call && (!video || (result.status >= 400 && result.status < 500))) {
+          if (video) voice.cancelVideo(admission.agora.id)
           tickets.delete(grant)
         }
+        if (video && result.status >= 400) return { status: result.status, data: { error: 'video_admission_failed' } }
         return result
       }).finally(() => { ticket.pending = null })
     }
@@ -181,12 +198,12 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     return ctx.json(result.status, result.data)
   }
 
-  async function useCall(ctx, match) {
+  async function useCall(ctx, match, video) {
     const [, id, seq, events] = match
     const req = ctx.req
     const token = bearer(req)
     const call = calls.get(id)
-    if (!call || !timingSafeEqual(call.hashedToken, digest(token))) throw error(404, 'call_not_found')
+    if (!call || call.video !== video || !timingSafeEqual(call.hashedToken, digest(token))) throw error(404, 'call_not_found')
     if (call.until <= clock()) throw error(410, 'call_expired')
     let path = '/calls/' + id
     const headers = { Authorization: 'Bearer ' + token }
@@ -214,6 +231,8 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
     if (slot) call[slot]++
     try {
       const result = await forward(path, req.method, headers, slot === 'uploads' ? await readChunk(req) : undefined)
+      if (video && ((req.method === 'DELETE' && [204, 404, 410].includes(result.status)) ||
+          (events && result.data?.closed === true))) voice.closeVideo(call.controlId)
       if (result.status === 204) {
         call.closed = true
         ctx.res.writeHead(204)
@@ -243,13 +262,16 @@ export function createGlanceRelay(secret, { fetchImpl = fetch, clock = Date.now 
       }
       return path === '/pair' ? beginLegacy(ctx) : checkLegacy(ctx)
     }
-    if (path === '/calls') {
+    const video = path === '/video/sessions' || path.startsWith('/video/sessions/')
+    if (video && !voice) throw error(503, 'video_not_configured')
+    const callPath = video ? '/calls' + path.slice('/video/sessions'.length) : path
+    if (callPath === '/calls') {
       requireMethod(req, 'POST')
-      return createCall(ctx)
+      return createCall(ctx, video)
     }
-    const match = /^\/calls\/([a-zA-Z0-9_-]{16,96})(?:\/chunks\/(\d{1,12})|\/(events))?$/.exec(path)
+    const match = /^\/calls\/([a-zA-Z0-9_-]{16,96})(?:\/chunks\/(\d{1,12})|\/(events))?$/.exec(callPath)
     if (!match) throw error(404, 'not_found')
-    return useCall(ctx, match)
+    return useCall(ctx, match, video)
   }
   return { handle }
 }

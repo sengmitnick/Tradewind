@@ -118,18 +118,22 @@ jobs:
           docker image inspect --format '{{json .RepoDigests}}' "$IMAGE:latest" | jq -e --arg ref "$IMAGE@$DIGEST" 'index($ref) != null'
           docker run -d --name tradewind-smoke --network host -e LISTEN_HOST=127.0.0.1 -e DATABASE_URL \
             -e PUBLIC_ORIGIN=https://notify.example.invalid -e ADMIN_TOKEN=ci-smoke-only \
+            -e AGORA_APP_ID="$(openssl rand -hex 16)" -e AGORA_APP_CERTIFICATE="$(openssl rand -hex 16)" \
+            -e AGORA_PIPELINE_ID=ci-test-pipeline -e AGORA_WHIP_BASE_URL=https://whip.example.invalid \
             -e GLANCE_RELAY_ENABLED=true -e CREDENTIAL_KEY="$(openssl rand -base64 32)" "$IMAGE:latest"
           trap 'docker rm -f tradewind-smoke >/dev/null' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:4387/healthz
           docker exec tradewind-smoke /opt/glance-venv/bin/python -m unittest discover -s omni_sidecar -t .
-          glance=http://127.0.0.1:4387/v1/glance/calls
-          call=$(curl -fsS -H 'Content-Type: application/json' \
-            -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
-            -H "X-Glance-Install: $(cat /proc/sys/kernel/random/uuid)" \
-            -d '{"mimeType":"video/mp4"}' "$glance")
-          id=$(jq -er '.id | select(length > 0)' <<< "$call")
-          token=$(jq -er '.token | select(length >= 32)' <<< "$call")
-          test "$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $token" "$glance/$id")" = 204
+          for route in calls video/sessions; do
+            glance="http://127.0.0.1:4387/v1/glance/$route"
+            call=$(curl -fsS -H 'Content-Type: application/json' \
+              -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+              -H "X-Glance-Install: $(cat /proc/sys/kernel/random/uuid)" \
+              -d '{"mimeType":"video/mp4"}' "$glance")
+            id=$(jq -er '.id | select(length > 0)' <<< "$call")
+            token=$(jq -er '.token | select(length >= 32)' <<< "$call")
+            test "$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $token" "$glance/$id")" = 204
+          done
           curl -fsS http://127.0.0.1:4387/api/console | jq -e '.pluginReady and (.maxApps == null) and (.usage.limit == null)'
           curl -fsS http://127.0.0.1:4387/brand/tradewind-push.svg > /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4387/admin)" = 404

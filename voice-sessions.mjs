@@ -48,7 +48,7 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
     }
   }
 
-  function reserve(req) {
+  function reserve(req, mode) {
     if (shuttingDown) throw fail(503, 'voice_stopping')
     const install = req.headers['x-glance-install']
     const key = req.headers['idempotency-key']
@@ -56,7 +56,7 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
     if (!uuid.test(key || '')) throw fail(400, 'random_idempotency_key_required')
     const now = clock()
     const owner = hash(install.toLowerCase()).toString('hex')
-    const grant = hash(owner + '/' + key.toLowerCase()).toString('hex')
+    const grant = hash(mode + '/' + owner + '/' + key.toLowerCase()).toString('hex')
     let own = 0, total = 0, active = 0, ownerActive = false
     for (const record of records.values()) {
       if (record.created + hour > now) {
@@ -72,7 +72,7 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
     if (active >= 4 || ownerActive) throw fail(429, 'voice_busy')
     if (own >= 5 || total >= 30) throw fail(429, 'voice_quota_exceeded')
     const id = randomUUID()
-    const record = { id, owner, grant, channel: 'glance-' + id, uid: 'aiui-' + id,
+    const record = { id, mode, owner, grant, channel: 'glance-' + id, uid: 'aiui-' + id,
       capability: randomBytes(32).toString('base64url'), created: now, deadline: now + maxDurationMs,
       expiry: now + leaseMs, closing: false, stopped: false }
     records.set(id, record)
@@ -90,6 +90,31 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
   // Keep short-lived WHIP credentials inside the hard session deadline.
   function whip(record) {
     return whipCredential(config, record.channel, Math.min(clock() + leaseMs, record.deadline))
+  }
+
+  function receipt(record) {
+    return { id: record.id, token: record.capability, lease: lease(record),
+      whip: { baseURL: config.whip, channel: record.channel, uid: record.uid, ...whip(record) } }
+  }
+
+  // The relay worker is the sole RTC participant for this wearer. Its private
+  // receipt authorizes only this reservation, using the same lease and teardown as voice.
+  function reserveVideo(req) {
+    if (!config) throw fail(503, 'video_not_configured')
+    return receipt(reserve(req, 'video').record)
+  }
+
+  function cancelVideo(id) {
+    const record = records.get(id)
+    if (record?.mode !== 'video') return
+    // An admission rejection from the worker must not consume an hourly slot.
+    if (!record.startWork) records.delete(id)
+    else void close(record).catch(() => {})
+  }
+
+  function closeVideo(id) {
+    const record = records.get(id)
+    if (record?.mode === 'video') void close(record).catch(() => {})
   }
 
   async function handle({ req, res, url, json, body }) {
@@ -110,9 +135,8 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
           ('tools' in data && (!Array.isArray(data.tools) || data.tools.length))) throw fail(400, 'invalid_voice_request')
     }
     if (create) {
-      const { record, status } = reserve(req)
-      return json(status, { id: record.id, token: record.capability, lease: lease(record),
-        whip: { baseURL: config.whip, channel: record.channel, uid: record.uid, ...whip(record) } })
+      const { record, status } = reserve(req, 'voice')
+      return json(status, receipt(record))
     }
     const [, id, action] = route
     const record = authorize(req, id)
@@ -140,7 +164,7 @@ export function createVoiceSessions(config, { fetchImpl = fetch, clock = Date.no
   }
 
   const timer = config && setInterval(() => { void sweep() }, 5000).unref()
-  return { handle, sweep, async shutdown() {
+  return { handle, sweep, reserveVideo, cancelVideo, closeVideo, async shutdown() {
     shuttingDown = true
     clearInterval(timer)
     await Promise.allSettled([...records.values()].filter(r => !r.stopped).map(close))

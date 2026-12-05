@@ -7,6 +7,7 @@ const internalSecret = enabled ? env.OMNI_INTERNAL_SECRET || randomBytes(32).toS
 const workerEnv = {
   PATH: env.PATH, LANG: env.LANG || 'C.UTF-8', PYTHONUNBUFFERED: '1',
   OMNI_INTERNAL_SECRET: internalSecret, OMNI_HOST: env.OMNI_HOST || '',
+  GLANCE_CONTROL_ORIGIN: 'http://127.0.0.1:' + (env.PORT || '4387'),
   DASHSCOPE_API_KEY: env.DASHSCOPE_API_KEY || '',
 }
 delete env.DASHSCOPE_API_KEY

@@ -12,6 +12,7 @@ from aiohttp import web
 
 from .media import InvalidSegment, MediaInput, decode_segment
 from .peer import OmniPeer
+from .shengwang import CallFailure, Reservation, ShengwangPeer
 
 
 CHUNK_LIMIT = 2 * 1024 * 1024
@@ -86,11 +87,12 @@ class Events:
 
 
 class Call:
-    def __init__(self, owner, grant, peer_factory):
+    def __init__(self, owner, grant, peer_factory, reservation=None):
         self.id = secrets.token_urlsafe(24)
         self.owner = owner
         self.grant = grant
         self.peer_factory = peer_factory
+        self.reservation = reservation
         self.media = MediaInput()
         self.peer = None
         self.connection = None
@@ -105,6 +107,10 @@ class Call:
         self.closed_at = None
         self.decode_errors = 0
         self.event_counts = dict.fromkeys(("ready", "speech_started", "response_started", "response_done", "audio"), 0)
+        # The provider lease belongs to this call from admission onward, even if
+        # the glasses disconnect before they deliver their first camera frame.
+        if reservation:
+            self.peer = peer_factory(self.media.audio, self.media.video, self.emit, reservation)
 
     async def emit(self, event):
         if self.closed:
@@ -119,9 +125,12 @@ class Call:
     async def start_peer(self):
         try:
             await asyncio.wait_for(self.peer.start(), 55)
+        except CallFailure as error:
+            await self.emit({"type": "error", "message": str(error)})
         except Exception:
             if not self.closed:
-                await self.emit({"type": "error", "message": "实时模型连接失败，请重新发起通话"})
+                message = "视频通话连接失败，请重新发起" if self.reservation else "实时模型连接失败，请重新发起通话"
+                await self.emit({"type": "error", "message": message})
 
     async def ingest(self, seq, body):
         digest = hashlib.sha256(body).digest()
@@ -148,7 +157,8 @@ class Call:
             self.recent.popitem(last=False)
         self.seq += 1
         if self.connection is None and self.media.audio.decoded and self.media.video.decoded:
-            self.peer = self.peer_factory(self.media.audio, self.media.video, self.emit)
+            if self.peer is None:
+                self.peer = self.peer_factory(self.media.audio, self.media.video, self.emit)
             self.connection = asyncio.create_task(self.start_peer())
         return result({"nextSeq": self.seq})
 
@@ -199,11 +209,12 @@ class Call:
 
 
 class Worker:
-    def __init__(self, secret, peer_factory=OmniPeer):
+    def __init__(self, secret, peer_factory, video_peer_factory):
         self.secret = secret.encode()
         self.calls = {}
         self.grants = {}
         self.peer_factory = peer_factory
+        self.video_peer_factory = video_peer_factory
 
     def token(self, call):
         return hmac.new(self.secret, ("call/" + call.id).encode(), hashlib.sha256).hexdigest()
@@ -217,7 +228,10 @@ class Worker:
 
     def admission(self, call, status):
         ttl = max(0, int(CALL_SECONDS - (time.monotonic() - call.started)))
-        return result({"id": call.id, "token": self.token(call), "expiresIn": ttl, "nextSeq": call.seq}, status)
+        receipt = {"id": call.id, "token": self.token(call), "expiresIn": ttl, "nextSeq": call.seq}
+        if call.reservation:
+            receipt["provider"] = "shengwang"
+        return result(receipt, status)
 
     async def start(self, request):
         owner = request.headers.get("X-Omni-Owner", "")
@@ -239,10 +253,20 @@ class Worker:
             return reject("请求格式无效", 400)
         if not isinstance(data, dict) or str(data.get("mimeType", "")).split(";", 1)[0] != "video/mp4":
             return reject("只接受 MP4 实时通话", 415)
+        reservation = None
+        if "provider" in data or "agora" in data:
+            if data.get("provider") != "shengwang":
+                return reject("视频通话服务无效", 400)
+            try:
+                reservation = Reservation.parse(data.get("agora"))
+            except ValueError:
+                return reject("视频通话授权无效", 400)
         if grant in self.grants:
             _, call_id = self.grants[grant]
             previous = self.calls.get(call_id)
-            if previous and not previous.closed and previous.owner == owner:
+            reservation_id = reservation.id if reservation else None
+            if (previous and not previous.closed and previous.owner == owner
+                    and reservation_id == (previous.reservation.id if previous.reservation else None)):
                 return self.admission(previous, 200)
             return reject("通话授权已使用", 409)
         active = [c for c in self.calls.values() if not c.closed]
@@ -250,7 +274,7 @@ class Worker:
             return reject("该设备已有通话", 409)
         if len(active) >= MAX_CALLS or len(self.calls) >= 48 or len(self.grants) >= 1024:
             return reject("通话资源繁忙", 429)
-        call = Call(owner, grant, self.peer_factory)
+        call = Call(owner, grant, self.video_peer_factory if reservation else self.peer_factory, reservation)
         self.calls[call.id] = call
         self.grants[grant] = (time.monotonic() + GRANT_SECONDS, call.id)
         return self.admission(call, 201)
@@ -324,10 +348,10 @@ class Worker:
             self.grants = {key: val for key, val in self.grants.items() if val[0] > now}
 
 
-def create_app(secret, peer_factory=OmniPeer):
+def create_app(secret, peer_factory=OmniPeer, video_peer_factory=ShengwangPeer):
     if len(secret) < 24:
         raise ValueError("OMNI_INTERNAL_SECRET must contain at least 24 characters")
-    worker = Worker(secret, peer_factory)
+    worker = Worker(secret, peer_factory, video_peer_factory)
 
     @web.middleware
     async def internal(request, handler):

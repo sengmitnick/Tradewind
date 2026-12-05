@@ -198,8 +198,8 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
     throw error
   }
   const provider = config.demo ? demoProvider() : rokidProvider(vault.open, fetchImpl)
-  const glance = config.glanceSecret ? createGlanceRelay(config.glanceSecret, { fetchImpl }) : null
   const voice = createVoiceSessions(config.voice, { fetchImpl })
+  const glance = config.glanceSecret ? createGlanceRelay(config.glanceSecret, { fetchImpl, voice: config.voice && voice }) : null
   const shared = { db, config, provider, fetchImpl, ...vault,
     usage: owner => usage(db, owner), deliveries: owner => deliveries(db, owner) }
 
@@ -229,6 +229,10 @@ export async function createService(config, { fetchImpl = fetch, worker = true }
         return
       }
       if (url.pathname.startsWith('/v1/glance/')) {
+        if (!glance && url.pathname.startsWith('/v1/glance/video/')) {
+          res.setHeader('Access-Control-Allow-Origin', '*')
+          throw httpError(503, 'video_not_configured')
+        }
         if (!glance) throw httpError(404, 'not_found')
         await glance.handle(ctx)
         return

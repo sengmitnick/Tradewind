@@ -39,7 +39,7 @@ export function createVoiceAgentFactory(config, fetchImpl) {
   // The SDK reads AGORA_AGENTS_API_BASE_URL and appends the correct regional API path.
   const client = new AgoraClient({ area: Area[config.area], appId: config.appId,
     appCertificate: config.certificate, fetch: fetchImpl, timeoutInSeconds: 10, maxRetries: 0, logging: { silent: true } })
-  return ({ id, channel, uid, deadline }) => {
+  return ({ id, channel, uid, deadline, mode }) => {
     const botUid = 'agent-' + id
     let providerId
     let reconcileUntil = 0
@@ -63,7 +63,12 @@ export function createVoiceAgentFactory(config, fetchImpl) {
           const result = await client.agents.start({
             appid: config.appId, name: 'glance-' + id, pipeline_id: config.pipelineId,
             properties: { channel, token: rtc, agent_rtc_uid: botUid, remote_rtc_uids: [uid],
-              enable_string_uid: true, idle_timeout: 60 },
+              enable_string_uid: true, idle_timeout: 60,
+              ...(mode === 'video' ? { llm: {
+                input_modalities: ['text', 'image'],
+                params: { model: 'qwen3.6-plus', enable_thinking: false },
+                system_messages: [{ role: 'system', content: '你在和戴眼镜的人视频通话。根据当前画面和问题，用一句自然的中文回答。看不清或没有画面就直接说明。' }],
+              } } : {}) },
           }, authorization(rtc))
           if (!result?.agent_id) throw Error('Missing cloud agent ID')
           providerId = result.agent_id
